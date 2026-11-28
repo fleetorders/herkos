@@ -22,6 +22,14 @@ export interface DetectResult {
 export interface WireResult {
   changed: string[];
   detail: string;
+  /**
+   * The operation did NOT reach its advertised end state — for `unwire`, a
+   * config herkos could not read still holds herkos entries, so removal is
+   * unfinished (the detail says what is left armed). `uninstall` exits
+   * non-zero on it: reporting success while the hook stays armed is the same
+   * silent guarantee `check` refuses to print. Absent means complete.
+   */
+  incomplete?: boolean;
 }
 
 /**
@@ -101,6 +109,14 @@ export interface HarnessAdapter {
    * mode. Never mutates config — it exercises what `wire` already installed.
    */
   liveProbeCommand?(ctx: ProbeContext): ProbeCommand | null;
+  /**
+   * One line on what the headless probe mode grants on this harness — what
+   * the agent CAN do for that turn, so the consent text can warn per
+   * harness instead of blanket: one harness's headless flag grants full
+   * tool access, another's runs under the configured permissions. Absent
+   * means the generic caution.
+   */
+  liveProbeAccess?: string;
 }
 
 /** What the probe orchestrator hands an adapter to build its headless command. */

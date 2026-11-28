@@ -118,6 +118,38 @@ describe("the candidate catalogue is generic and valid", () => {
     }
   });
 
+  it("is not covered while ANY of its spellings is open — one protected path must not hide the candidate", () => {
+    // A rule protecting `.databrickscfg` alone leaves the candidate's
+    // `.databricks/token` spelling open; the file the machine actually has
+    // may be exactly that one. One covered spelling used to suppress the
+    // whole candidate.
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "herkos-home-"));
+    try {
+      fs.mkdirSync(path.join(home, ".databricks"), { recursive: true });
+      fs.writeFileSync(path.join(home, ".databricks", "token"), "secret");
+      fs.writeFileSync(
+        policyFile,
+        JSON.stringify({
+          rules: [
+            {
+              id: "databricks-legacy-only",
+              class: "credential-read",
+              description: "the legacy spelling only",
+              paths: [".databrickscfg"],
+            },
+          ],
+        }),
+      );
+      const ids = discoverCandidates(loadEffectivePolicy(), home).map(
+        (d) => d.candidate.rule.id,
+      );
+      expect(ids).toContain("databricks-token");
+    } finally {
+      fs.rmSync(home, { recursive: true, force: true });
+      fs.rmSync(policyFile, { force: true });
+    }
+  });
+
   it("names only home-relative probe paths (nothing machine-specific)", () => {
     for (const c of CANDIDATES) {
       expect(c.probe.startsWith("/")).toBe(false);

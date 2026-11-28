@@ -355,6 +355,95 @@ describe("re-running init over an earlier install", () => {
     expect(fs.readFileSync(cfg, "utf8")).toBe(before);
   });
 
+  it('Codex: refuses the same-table spelling with dotted whitespace too — `[permissions . "herkos"]` decodes to ours', () => {
+    const cfg = path.join(process.env.CODEX_HOME!, "config.toml");
+    const before = '[permissions . "herkos"]\nextends = ":workspace"\n';
+    fs.writeFileSync(cfg, before);
+    expect(() => codexAdapter.wire(compile(loadEffectivePolicy()))).toThrow(
+      "more than once",
+    );
+    expect(fs.readFileSync(cfg, "utf8")).toBe(before);
+  });
+
+  it("Codex: managed-block markers quoted inside a multiline string are the user's text", () => {
+    // A quoted example carrying BOTH markers used to be deleted by the
+    // block-stripping regex before string detection ever ran — the user's
+    // string came back emptied of everything between the markers.
+    const cfg = path.join(process.env.CODEX_HOME!, "config.toml");
+    const doc =
+      'model = "x"\n' +
+      'notes = """\n' +
+      "# >>> herkos managed (do not edit between markers) >>>\n" +
+      "this example shows what a managed block looks like\n" +
+      "# <<< herkos managed <<<\n" +
+      '"""\n\n' +
+      '[projects."/work/a"]\ntrust_level = "trusted"\n';
+    fs.writeFileSync(cfg, doc);
+    codexAdapter.wire(compile(loadEffectivePolicy()));
+    const out = fs.readFileSync(cfg, "utf8");
+    expect(out).toContain(
+      "# >>> herkos managed (do not edit between markers) >>>\n" +
+        "this example shows what a managed block looks like\n" +
+        "# <<< herkos managed <<<\n",
+    );
+    // The REAL managed block is written exactly once, after the user's text.
+    expect(
+      out.match(/# >>> herkos managed \(do not edit between markers\) >>>/g),
+    ).toHaveLength(2);
+    expect(codexAdapter.verify().ok).toBe(true);
+    // And unwire takes only the real block: the string rides through and the
+    // file is the user's again, byte for byte.
+    codexAdapter.unwire();
+    expect(fs.readFileSync(cfg, "utf8")).toBe(doc);
+  });
+
+  it("Codex: an escaped quote inside the string does not close it early", () => {
+    // `put ` + backslash + three quotes: the escaped quote is content, the
+    // two after it are content, and the string stays OPEN past the line. A
+    // plain indexOf for the closer found the three-quote run and "closed"
+    // the string one quote early, so the example table below read as
+    // structure — cleanup then deleted the user's text with the real
+    // closing delimiter, leaving TOML Codex cannot load.
+    const cfg = path.join(process.env.CODEX_HOME!, "config.toml");
+    const stringLine = "put " + "\\" + '"""' + "\n";
+    const doc =
+      'model = "x"\n' +
+      'notes = """\n' +
+      stringLine +
+      "[permissions.herkos]  # an example, still inside the string\n" +
+      '"""\n\n' +
+      '[projects."/work/a"]\ntrust_level = "trusted"\n';
+    fs.writeFileSync(cfg, doc);
+    codexAdapter.wire(compile(loadEffectivePolicy()));
+    const out = fs.readFileSync(cfg, "utf8");
+    expect(out).toContain(
+      stringLine +
+        "[permissions.herkos]  # an example, still inside the string\n",
+    );
+    // The real table exists exactly once — the string's example is not it.
+    expect(out.match(/^\[permissions\.herkos\]$/gm)).toHaveLength(1);
+    expect(codexAdapter.verify().ok).toBe(true);
+  });
+
+  it("Codex: a QUOTED root selector key is the user's own conflict, not a duplicate waiting to happen", () => {
+    // `"default_permissions" = "workspace"` is the same TOML key as the bare
+    // spelling: missing it read as "no conflict", init appended its own
+    // selector, and Codex refused the file for a duplicate root key.
+    const cfg = path.join(process.env.CODEX_HOME!, "config.toml");
+    fs.writeFileSync(
+      cfg,
+      '"default_permissions" = "workspace"\n\n[other]\nx = 1\n',
+    );
+    const r = codexAdapter.wire(compile(loadEffectivePolicy()));
+    const out = fs.readFileSync(cfg, "utf8");
+    // Exactly the user's selector as a KEY — herkos added none. (The managed
+    // block's comment names the key too; only assignment lines count.)
+    expect(out.match(/^\s*["']?default_permissions["']?\s*=/gm)).toHaveLength(
+      1,
+    );
+    expect(r.detail).toContain("you already set default_permissions");
+  });
+
   it("recognises a quoted path containing an apostrophe, parenthesis or ampersand", () => {
     for (const home of ["/Users/Pat O'Brien", "/Users/A (b)", "/Users/R&D"]) {
       const p = `${home}/.config/herkos/hook-claude-code.sh`;
@@ -398,6 +487,32 @@ describe("re-running init over an earlier install", () => {
     expect(commandRuns("sh ~/.config/herkos/hook-claude-code.sh", abs)).toBe(
       true,
     );
+  });
+
+  it("claims a quoted copy of the script's filename only when something runs it", () => {
+    const abs = path.join(home, ".config", "herkos", "hook-claude-code.sh");
+    // A DIFFERENT file whose name starts with our path, quoted with a space:
+    // in command position that word is the program being executed — someone
+    // else's registration. Claiming it made uninstall remove it silently.
+    expect(commandRuns(`"${abs} copy"`, abs)).toBe(false);
+    expect(commandRuns(`"${abs} copy" --flag`, abs)).toBe(false);
+    // But the same quoted shape as a runner's argument is shell source
+    // (`sh -c "…"`): our script plus arguments is exactly an invocation,
+    // and missing it piled a duplicate registration on every init.
+    expect(commandRuns(`sh -c "${abs} --harness codex"`, abs)).toBe(true);
+  });
+
+  it("claims an invocation through a resolved interpreter path", () => {
+    const abs = path.join(home, ".config", "herkos", "hook-claude-code.sh");
+    expect(commandRuns(`/bin/sh ${abs}`, abs)).toBe(true);
+    expect(commandRuns(`/usr/bin/env sh ${abs}`, abs)).toBe(true);
+    expect(commandRuns(`/bin/bash ${abs}`, abs)).toBe(true);
+    // The no-execute switches hold for resolved paths too: `/bin/sh -n`
+    // parses the script, it does not run it.
+    expect(commandRuns(`/bin/sh -n ${abs}`, abs)).toBe(false);
+    expect(commandRuns(`/bin/sh -o noexec ${abs}`, abs)).toBe(false);
+    // Reading through a resolved path is still reading.
+    expect(commandRuns(`/bin/cat ${abs}`, abs)).toBe(false);
   });
 
   it("recognises the registration wire itself writes when the path contains a space", () => {

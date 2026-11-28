@@ -854,9 +854,13 @@ export function validatePolicy(policy: EffectivePolicy): ValidationResult {
     // apply per token at run time, and a narrow one may legitimately match the
     // bare fragment itself (`paths: ["secrets/"]` with `notPaths: ["/$"]`
     // allows `ls secrets/` while `cat secrets/prod/db.json` still blocks) —
-    // testing the bare text refused that policy and `init` wrote nothing. An
-    // exclusion matching the embedded probe matches fragment-bearing tokens
-    // generally, which is the disabling shape.
+    // testing the bare text refused that policy and `init` wrote nothing.
+    // One glued probe shape is not enough either: fragment `.doc` with
+    // exclusion `\.docx$` matched the fabricated `x/.docx` and refused a
+    // rule that works — `report.doc` still fires, only `.docx` tokens are
+    // carved out. The disabling signature is an exclusion that matches
+    // fragment-bearing tokens in EVERY representative shape; matching one
+    // shape is just that exclusion being narrower than the rule.
     if (errors.length === beforeMatchers) {
       const frags = (rule.paths ?? []).filter(
         (x): x is string => typeof x === "string" && x.length > 0,
@@ -866,9 +870,10 @@ export function validatePolicy(policy: EffectivePolicy): ValidationResult {
           (x): x is string => typeof x === "string" && x.length > 0,
         )) {
           for (const frag of frags) {
-            if (grepMatches(np, `x/${frag}x`)) {
+            const shapes = [`x/${frag}`, `x/${frag}q`];
+            if (shapes.every((probe) => grepMatches(np, probe))) {
               errors.push(
-                `rule ${rid}: notPaths entry ${JSON.stringify(np)} matches the rule's own path fragment ${JSON.stringify(frag)} in a token that merely contains it — it would disable the rule for every subject that fragment matches`,
+                `rule ${rid}: notPaths entry ${JSON.stringify(np)} matches the rule's own path fragment ${JSON.stringify(frag)} in every fragment-bearing token probed — it would disable the rule for every subject that fragment matches`,
               );
             }
           }

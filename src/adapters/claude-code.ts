@@ -75,12 +75,23 @@ const RUNNER_WORDS = new Set([
   "timeout",
 ]);
 
+/** The interpreters and `env`, by their basename: `/bin/sh`, `/usr/bin/env` —
+ * a registration the harness or the user wrote with the resolved path runs
+ * the script exactly as the bare name does, and reading only the bare names
+ * made every later `init` pile a duplicate registration beside it. */
+const RUNNER_BASES = new Set(["sh", "bash", "dash", "zsh", "env"]);
+
+function isRunnerWord(word: string): boolean {
+  if (RUNNER_WORDS.has(word)) return true;
+  return RUNNER_BASES.has(word.slice(word.lastIndexOf("/") + 1));
+}
+
 /** A word that may sit between a runner and the script and still mean the
  * runner invokes it: another runner, a flag, an env assignment (`env` and
  * the `FOO=1 sh …` form), or a timeout's duration. */
 function isRunnerArgument(word: string): boolean {
   return (
-    RUNNER_WORDS.has(word) ||
+    isRunnerWord(word) ||
     word.startsWith("-") ||
     /^[A-Za-z_][A-Za-z0-9_]*=/.test(word) ||
     /^\d+$/.test(word)
@@ -99,6 +110,12 @@ function withoutLeadingAssignments(words: string[]): string[] {
 
 const SHELL_WORDS = new Set(["sh", "bash", "dash", "zsh"]);
 
+/** A shell interpreter, by name or by path (`/bin/sh`): the no-execute
+ * switches below belong to one, whoever spelled the path. */
+function isShellWord(word: string): boolean {
+  return SHELL_WORDS.has(word.slice(word.lastIndexOf("/") + 1));
+}
+
 /** Is the word at `idx` a shell's no-execute switch (`sh -n script` only
  * parses the script; `-o noexec` likewise)? Judged against the nearest
  * runner before it, since `nice -n 10 sh script` is a priority, not a
@@ -107,12 +124,12 @@ function noExec(words: string[], idx: number): boolean {
   const w = words[idx]!;
   let owner = "";
   for (let k = idx - 1; k >= 0; k--) {
-    if (RUNNER_WORDS.has(words[k]!)) {
+    if (isRunnerWord(words[k]!)) {
       owner = words[k]!;
       break;
     }
   }
-  if (!SHELL_WORDS.has(owner)) return false;
+  if (!isShellWord(owner)) return false;
   if (w === "noexec") return words[idx - 1] === "-o";
   return /^-[A-Za-z]*n[A-Za-z]*$/.test(w);
 }
@@ -198,13 +215,31 @@ export function commandRuns(command: string, abs: string): boolean {
         // An assignment word (`HOOK=/path/hook.sh echo`) names the path as
         // a VALUE; it never runs it.
         if (ASSIGNMENT.test(word)) return false;
-        const claims =
+        // As a runner's ARGUMENT the old boundary rules stand: the word can
+        // be shell source (`sh -c '"$abs" --harness x'`), where our path
+        // plus a space plus more words is exactly an invocation.
+        const claimsArg =
           word === s ||
           (word.startsWith(s) && !pathChar.test(word[s.length] ?? "")) ||
           (word.endsWith(s) &&
             !pathChar.test(word[word.length - s.length - 1] ?? ""));
-        if (!claims || i === 0) return claims;
-        if (!RUNNER_WORDS.has(words[0]!)) return false;
+        if (i === 0) {
+          // Command position is stricter: the word IS the program being
+          // executed, and a whitespace inside one dequoted word is a quoted
+          // space — part of a DIFFERENT filename (`"/path/hook.sh copy"`).
+          // Reading every non-path character as a boundary claimed such
+          // files, and uninstall silently removed a registration that was
+          // never herkos's.
+          const notBoundary = (ch: string | undefined): boolean =>
+            ch !== undefined && !pathChar.test(ch) && !/\s/.test(ch);
+          return (
+            word === s ||
+            (word.startsWith(s) && notBoundary(word[s.length])) ||
+            (word.endsWith(s) && notBoundary(word[word.length - s.length - 1]))
+          );
+        }
+        if (!claimsArg) return false;
+        if (!isRunnerWord(words[0]!)) return false;
         return words
           .slice(1, i)
           .every((w, j) => isRunnerArgument(w) && !noExec(words, j + 1));
@@ -528,7 +563,11 @@ function readSettingsForWire(sp: string): {
  * Read the harness settings for READ-ONLY inspection (verify, unwire):
  * absent, present-but-unreadable (with the reason), or parsed. The settings
  * file is the one the user hand-edits most; a corrupted copy is a diagnosis
- * ("not valid JSON"), never a stack trace out of status/uninstall.
+ * ("not valid JSON"), never a stack trace out of status/uninstall — and that
+ * covers SHAPE, not just syntax: `{"hooks":{"PreToolUse":{}}}` parses as JSON
+ * but its event value is not a list, and reading it as one crashed status
+ * ("filter is not a function") and uninstall ("entries is not iterable").
+ * Valid JSON of the wrong shape is just as unreadable to herkos.
  */
 function readSettingsForRead(
   sp: string,
@@ -549,7 +588,27 @@ function readSettingsForRead(
       reason: `holds ${describeValue(parsed)}, not a JSON object`,
     };
   }
-  return { kind: "ok", settings: parsed as Record<string, unknown> };
+  const settings = parsed as Record<string, unknown>;
+  const hooks = settings["hooks"];
+  if (hooks !== undefined) {
+    if (typeof hooks !== "object" || hooks === null || Array.isArray(hooks)) {
+      return {
+        kind: "broken",
+        reason: `"hooks" is ${describeValue(hooks)}, not an object`,
+      };
+    }
+    for (const [event, entries] of Object.entries(
+      hooks as Record<string, unknown>,
+    )) {
+      if (!Array.isArray(entries)) {
+        return {
+          kind: "broken",
+          reason: `"hooks.${event}" is ${describeValue(entries)}, not a list`,
+        };
+      }
+    }
+  }
+  return { kind: "ok", settings };
 }
 
 export function detectConfigDir(): string {
@@ -805,14 +864,21 @@ log_block() {
 # it what is left, so none of the three can drift from the others (each once
 # carried its own copy of the loop, and st_one's copy had already drifted to
 # whole-subject semantics — the exact drift the selftest exists to catch).
+# Kept tokens are joined by single spaces with NO trailing space: the result
+# is re-grepped as a subject, and a tacked-on space broke every end-anchored
+# pattern (a 'done$' rule stopped matching "report done"), failing the
+# selftest of rules that block correctly at run time.
 remaining_tokens() {
   oIFS=$IFS
   IFS=" $TAB"
   set -f
+  out=""
   for tok in $1; do
-    printf '%s' "$tok" | grep -Eq -e "$2" 2>/dev/null || printf '%s ' "$tok"
+    printf '%s' "$tok" | grep -Eq -e "$2" 2>/dev/null && continue
+    if [ -n "$out" ]; then out="$out $tok"; else out="$tok"; fi
   done
   IFS=$oIFS
+  printf '%s' "$out"
   return 0
 }
 
@@ -1262,7 +1328,10 @@ function ownsCommand(command: string): boolean {
 
 /** Does this settings entry run one of the scripts herkos owns? */
 function isOurs(entry: SettingsHookEntry): boolean {
-  return (entry.hooks ?? []).some((h) => ownsCommand(h.command ?? ""));
+  // An entry's command list that is not a list is not ours either — pass it
+  // through untouched rather than crash on `.some`.
+  if (!Array.isArray(entry.hooks)) return false;
+  return entry.hooks.some((h) => ownsCommand(h.command ?? ""));
 }
 
 export const claudeCodeAdapter: HarnessAdapter = {
@@ -1442,12 +1511,15 @@ export const claudeCodeAdapter: HarnessAdapter = {
       // parse), and nothing they still reference may come out either. The hook
       // entries sit inside the file, armed again the moment it is repaired,
       // and the ownership record is the only list of the deny and sandbox
-      // entries that re-run removes. Touch nothing and say so.
+      // entries that re-run removes. Touch nothing and say so — and say it
+      // as a FAILURE: uninstall reporting success while the hook stays armed
+      // is exactly the silent guarantee `check` refuses to print.
       return {
         changed,
+        incomplete: ownedFiles.some((p) => fs.existsSync(p)) || undefined,
         detail: ownedFiles.some((p) => fs.existsSync(p))
-          ? `uninstall could not finish: ${sp} is not valid JSON (${read.reason}); herkos files and entries stay in place, the hook still armed; fix or remove the file, then re-run 'herkos uninstall' to finish`
-          : `nothing of herkos found on disk; ${sp} is not valid JSON (${read.reason}), so entries inside it could not be checked; fix or remove the file if herkos was wired here`,
+          ? `uninstall could not finish: ${sp} cannot be read (${read.reason}); herkos files and entries stay in place, the hook still armed; fix or remove the file, then re-run 'herkos uninstall' to finish`
+          : `nothing of herkos found on disk; ${sp} cannot be read (${read.reason}), so entries inside it could not be checked; fix or remove the file if herkos was wired here`,
       };
     }
     if (read.kind === "ok") {
@@ -1547,6 +1619,9 @@ export const claudeCodeAdapter: HarnessAdapter = {
     };
   },
 
+  liveProbeAccess:
+    "the headless mode (--dangerously-skip-permissions) grants the agent FULL tool access for that one turn — the decoy bounds what it is ASKED to do, not what it can do",
+
   coverage(policy: CompiledPolicy): RuleCoverage[] {
     let deny: unknown[] = [];
     let credentialEntries: unknown[] = [];
@@ -1565,9 +1640,25 @@ export const claudeCodeAdapter: HarnessAdapter = {
       const rawFiles = s.sandbox?.credentials?.files;
       if (Array.isArray(rawFiles)) credentialEntries = rawFiles;
       sandboxOn = s.sandbox?.enabled === true;
-      hookRegistered = JSON.stringify(s.hooks?.PreToolUse ?? []).includes(
-        hookPath(),
-      );
+      // Credit the hook only for a PreToolUse registration that RUNS it for
+      // every tool (matcher `*` or absent — the same currency verify()
+      // demands). Searching the serialized JSON for the path credited a
+      // registration that merely MENTIONED the script — a wrapper that cats
+      // it — so status printed "NOT wired" from verify and "hook on every
+      // tool" from coverage for the same file.
+      const pre = s.hooks?.PreToolUse;
+      hookRegistered =
+        Array.isArray(pre) &&
+        (pre as { matcher?: unknown; hooks?: unknown }[]).some((e) => {
+          if (e?.matcher !== undefined && e.matcher !== "*" && e.matcher !== "")
+            return false;
+          return (
+            Array.isArray(e?.hooks) &&
+            (e.hooks as { command?: unknown }[]).some((h) =>
+              commandRuns(String(h?.command ?? ""), hookPath()),
+            )
+          );
+        });
     } catch {
       // No readable settings: nothing is wired.
     }
@@ -1625,7 +1716,7 @@ export const claudeCodeAdapter: HarnessAdapter = {
       return {
         ok: false,
         state: "broken",
-        detail: `${sp} is not valid JSON (${read.reason}) — herkos cannot verify the wiring; fix or remove the file, then re-run 'herkos status'`,
+        detail: `${sp} cannot be read (${read.reason}) — herkos cannot verify the wiring; fix or remove the file, then re-run 'herkos status'`,
       };
     }
     const settings = read.settings;

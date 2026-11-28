@@ -56,8 +56,16 @@ describe("a corrupt harness settings file is a diagnosis, not a crash", () => {
 
   const settingsFile = (): string => path.join(configDir, "settings.json");
   const brokenCases: [name: string, contents: string, message: RegExp][] = [
-    ["not valid JSON", "{oops", /is not valid JSON/],
+    ["not valid JSON", "{oops", /cannot be read \(.*\)/],
     ["an array, not an object", "[]", /holds an array, not a JSON object/],
+    // Valid JSON of the wrong SHAPE is just as unreadable: an event value
+    // that is not a list used to crash verify ("filter is not a function")
+    // and unwire ("entries is not iterable").
+    [
+      "a PreToolUse that is an object, not a list",
+      '{"hooks":{"PreToolUse":{}}}',
+      /"hooks.PreToolUse" is an object, not a list/,
+    ],
   ];
 
   // verify() needs the hook file to exist before it reads the settings, or it
@@ -98,7 +106,10 @@ describe("a corrupt harness settings file is a diagnosis, not a crash", () => {
       expect(fs.existsSync(policySnapshotPath())).toBe(true);
       expect(fs.existsSync(ownedSettingsPath())).toBe(true);
       expect(r.detail).toMatch(/uninstall could not finish/);
-      expect(r.detail).toMatch(/not valid JSON/);
+      expect(r.detail).toMatch(/cannot be read/);
+      // Unfinished is a failure, not a success that happens to mention a
+      // warning: uninstall exits non-zero on it.
+      expect(r.incomplete).toBe(true);
       expect(r.detail).toMatch(/re-run 'herkos uninstall' to finish/);
     },
   );

@@ -395,6 +395,19 @@ describe("notPaths exclusions", () => {
     expect(v.errors).toEqual([]);
   });
 
+  it("accept an exclusion that carves one extension out of the fragment — .doc out of .docx", () => {
+    // `paths: [".doc"]` with `notPaths: ["\\.docx$"]` refuses only tokens
+    // that END in .docx: `report.doc` still fires the rule. The probe used
+    // to glue one character after the fragment (fabricating `x/.docx`, a
+    // token no real subject needs to carry) and refused this working policy
+    // as self-disabling — one matching shape is an exclusion being narrower
+    // than the rule, not the disabling signature.
+    const v = validatePolicy(
+      ruleWith({ paths: [".doc"], notPaths: ["\\.docx$"] }),
+    );
+    expect(v.errors).toEqual([]);
+  });
+
   it("accept the baseline dotenv exclusion — it must not swallow the dotenv fragment", () => {
     const dotenv = BASELINE.find((r) => r.id === "dotenv-files")!;
     const v = validatePolicy({

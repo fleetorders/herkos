@@ -221,23 +221,24 @@ export const CANDIDATES: Candidate[] = [
 /**
  * Is a candidate already covered by an effective rule? Reuses the hook's own
  * substring semantics, in the one sound direction: a rule with a path
- * fragment F covers the candidate when F appears INSIDE one of the
- * candidate's own path fragments — every path the candidate would match also
- * contains F, so the rule already blocks it (the baseline `.pypirc` covers
- * the `.pypirc` candidate). The reverse — the rule's fragment containing the
- * candidate's — proves nothing: such a rule is NARROWER than the candidate,
- * protecting one specific spelling while the candidate's other paths and
- * siblings stay open. The candidate id already being a rule id also counts.
+ * fragment F covers a candidate path P when F appears INSIDE P — every token
+ * P matches also contains F, so the rule already blocks it (the baseline
+ * `.pypirc` covers the `.pypirc` candidate). The reverse — the rule's
+ * fragment containing the candidate's — proves nothing: such a rule is
+ * NARROWER than the candidate, protecting one specific spelling while the
+ * candidate's other paths and siblings stay open. EVERY spelling of the
+ * candidate must be covered, and the covering fragments may come from
+ * different rules: a rule protecting `.databrickscfg` alone left the
+ * candidate's `.databricks/token` spelling open, and one covered spelling
+ * used to suppress the whole candidate — the file the machine actually had
+ * went unnudged. The candidate id already being a rule id also counts (a
+ * rule with this id is the user's own take on the candidate).
  */
 function isCovered(candidate: Candidate, effective: EffectivePolicy): boolean {
   if (effective.rules.some((r) => r.id === candidate.rule.id)) return true;
+  const frags = effective.rules.flatMap((r) => r.paths ?? []);
   const mine = candidate.rule.paths ?? [];
-  for (const r of effective.rules) {
-    for (const frag of r.paths ?? []) {
-      if (mine.some((m) => m.includes(frag))) return true;
-    }
-  }
-  return false;
+  return mine.length > 0 && mine.every((m) => frags.some((f) => m.includes(f)));
 }
 
 export interface Discovery {

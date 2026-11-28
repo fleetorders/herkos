@@ -2,7 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, it, expect, afterEach } from "vitest";
-import { fireHook, isolateConfig, writeHook } from "./helpers.js";
+import { call, fireHook, isolateConfig, writeHook } from "./helpers.js";
 
 const cfg = isolateConfig();
 
@@ -183,5 +183,44 @@ describe("--selftest asserts the baked rules against their policy examples", () 
     expect(row).toBeDefined();
     expect(row!.ok).toBe(true);
     expect(s.ok).toBe(true);
+  });
+});
+
+describe("an end-anchored pattern survives the exclusion's token walk", () => {
+  // remaining_tokens used to append one trailing space after every kept
+  // token; the result is re-grepped as a subject, so a `done$` rule stopped
+  // matching "report done" the moment the rule carried ANY exclusion — the
+  // selftest failed on a rule that blocks correctly at run time, and the
+  // runtime notice missed the same way.
+  const RULES = {
+    rules: [
+      {
+        id: "no-done",
+        class: "command-never",
+        description: "a command ending in done",
+        commandPatterns: ["done$"],
+        notPaths: ["\\.tmp$"],
+        match: ["report done"],
+      },
+    ],
+  };
+
+  it("--selftest passes and fires the match example", () => {
+    write(RULES);
+    const r = selftest(hookFrom(compile(loadEffectivePolicy())));
+    expect(r.exit).toBe(0);
+    expect(r.stderr).not.toContain("selftest FAIL");
+  });
+
+  it("the runtime notice fires for the end-anchored match too", () => {
+    write({ rules: [{ ...RULES.rules[0], disposition: "open" }] });
+    const r = fireHook(
+      writeHook(
+        generateHook({ ...compile(loadEffectivePolicy()), logFile: "" }),
+      ),
+      call("Bash", { command: "report done" }),
+    );
+    expect(r.exit).toBe(0);
+    expect(r.stderr).toContain("herkos NOTICE (rule no-done)");
   });
 });

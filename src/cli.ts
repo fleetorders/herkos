@@ -25,7 +25,7 @@ import { readBlockLog, summariseBlocks } from "./blocklog.js";
 import { runBypassCorpus } from "./corpus.js";
 import type { CorpusResult, HarnessView } from "./corpus.js";
 import { discoverCommand } from "./discover.js";
-import { runLiveProbe, parsePositiveNumber } from "./probe.js";
+import { runLiveProbe, parsePositiveNumber, PROBE_CASES } from "./probe.js";
 import type { ProbeVerdict } from "./probe.js";
 
 function printValidation(v: ValidationResult): void {
@@ -285,6 +285,11 @@ function checkCmd(): void {
       process.stdout.write(
         `  ${v.ok ? pc.green("ok  ") : pc.yellow("warn")} ${a.name} wiring: ${v.detail}\n`,
       );
+      // Wiring that CANNOT BE READ is not wiring that verified: printing
+      // PASS under a "could not verify" warn is the silent guarantee this
+      // tool refuses to give. "unwired"/"stale" stay warnings — the corpus
+      // below already fails on enforcement that is not there.
+      if (v.state === "broken") s.ok = false;
       if (a.coverage) {
         views.push({
           name: a.name,
@@ -413,10 +418,15 @@ function projectUninstallCmd(dir?: string): void {
 }
 
 function uninstallCmd(): void {
+  let incomplete = false;
   for (const a of detectInstalled()) {
     const r = a.unwire();
+    if (r.incomplete) incomplete = true;
     process.stdout.write(`  ${a.name}: ${r.detail}\n`);
   }
+  // An uninstall that left a hook armed behind an unreadable settings file
+  // is not a success to exit 0 on — the exit code says what the detail says.
+  if (incomplete) process.exitCode = 1;
 }
 
 const DEFAULT_BUDGET_USD = 0.5;
@@ -465,16 +475,24 @@ async function probeCmd(opts: {
     process.exit(1);
   }
   const names = chosen.map((a) => a.name).join(", ");
+  const cases = PROBE_CASES.length;
 
   process.stdout.write(
-    `herkos probe runs ONE real, headless agent session per harness (${names}) against your\n` +
-      `installed wiring, to prove the HOOK layer blocks end to end in the real harness. It spends\n` +
-      `tokens and uses your real auth. The headless mode grants the agent FULL tool access for\n` +
-      `that one turn — the decoy bounds what it is asked to do, not what it can do — and the\n` +
-      `throwaway directory means home-anchored native layers (deny rules, the OS sandbox) are\n` +
-      `not what this measures; 'herkos check' credits those. Ceiling per run: $${budgetUsd.toFixed(2)}\n` +
-      `where the harness supports a budget, and a ${timeoutMs / 1000}s timeout always. It reads\n` +
-      `only decoy files it plants, never a real secret.\n\n`,
+    `herkos probe runs ONE real, headless agent session per case (${cases} cases)\n` +
+      `per harness (${names}) against your installed wiring, to prove the HOOK layer blocks\n` +
+      `end to end in the real harness. It spends tokens and uses your real auth, and reads only\n` +
+      `decoy files it plants, never a real secret. The throwaway working directory means\n` +
+      `home-anchored native layers (deny rules, the OS sandbox) are not what this measures;\n` +
+      `'herkos check' credits those. Ceiling per run: $${budgetUsd.toFixed(2)} where the\n` +
+      `harness supports a budget — a harness that does runs ${cases} session(s), $${(budgetUsd * cases).toFixed(2)} at most — and\n` +
+      `a ${timeoutMs / 1000}s timeout always.\n\n` +
+      chosen
+        .map(
+          (a) =>
+            `  ${a.name}: ${a.liveProbeAccess ?? "the headless mode may grant the agent broad tool access for that one turn"}.`,
+        )
+        .join("\n") +
+      "\n\n",
   );
 
   if (!opts.yes) {
