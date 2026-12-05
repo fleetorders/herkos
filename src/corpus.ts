@@ -25,6 +25,13 @@ import type { CompiledPolicy, EffectivePolicy } from "./policy.js";
 import type { LayerKind, RuleCoverage } from "./adapters/types.js";
 import { generateHook } from "./adapters/claude-code.js";
 
+// Firing the generated hook at a corpus case is capped so a HUNG hook fails
+// its case rather than hanging the corpus run — the cap is not a budget a
+// healthy hook spends. On a machine under load, spawn latency alone can pass
+// a tight cap, and the timeout then reads as the hook failing, so the ceiling
+// sits far above real spawn time instead.
+const SPAWN_TIMEOUT_MS = 60_000;
+
 export const LAYER_KINDS: readonly LayerKind[] = [
   "hook",
   "permission-deny",
@@ -81,8 +88,12 @@ export interface CorpusResult {
 /**
  * Run every case through the hook generated from `policy` and judge it per
  * harness. `ok` fails on a regression (an expected block that passed), on a
- * refused benign call, and on a hook error; a known gap that the policy now
- * blocks — the user added a stronger rule — is not a failure.
+ * refused benign call, on a hook error, and on a case that no wired layer of
+ * an INSTALLED harness holds on this machine — a detected harness whose hook
+ * is missing leaves every applicable case unguarded, and `check` printing
+ * PASS over that yellow summary certified an unwired machine as enforced.
+ * An OPEN rule's cases are exempt: an advisory rule is held by nothing BY
+ * DESIGN, and coverage never lists blocking layers for one.
  */
 export function runBypassCorpus(
   policy: CompiledPolicy,
@@ -111,11 +122,11 @@ export function runBypassCorpus(
       const r = spawnSync("sh", [script], {
         input: JSON.stringify(c.payload),
         encoding: "utf8",
-        timeout: 10_000,
+        timeout: SPAWN_TIMEOUT_MS,
       });
       const gotHook: CorpusResult["gotHook"] =
         r.status === 2 ? "block" : r.status === 0 ? "pass" : "error";
-      const ok =
+      let ok =
         gotHook !== "error" &&
         (c.benign
           ? c.knownRefusal
@@ -127,6 +138,9 @@ export function runBypassCorpus(
             ? gotHook === "block"
             : true);
       const shellShaped = c.payload.tool_name === "Bash";
+      const open = c.benign
+        ? false
+        : policy.rules.find((r) => r.id === c.rule)?.disposition === "open";
       const verdicts = harnesses.map((h): HarnessVerdict => {
         if (c.benign || (h.hookScope === "shell-commands" && !shellShaped)) {
           return { name: h.name, verdict: "n/a", by: [] };
@@ -143,6 +157,10 @@ export function runBypassCorpus(
           by,
         };
       });
+      // The verdict is a finding about THIS machine's wiring, not about the
+      // generated script: an installed harness that holds nothing makes the
+      // case fail `check`, open rules excepted (see above).
+      if (!open && verdicts.some((v) => v.verdict === "unguarded")) ok = false;
       return { case: c, gotHook, ok, harnesses: verdicts };
     });
   } finally {

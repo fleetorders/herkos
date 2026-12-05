@@ -204,10 +204,6 @@ function parseVersion(
 const ROOT_MARK =
   "# >>> herkos managed root key (see the herkos block at the end) <<<";
 const ROOT_LINE = `default_permissions = "${PROFILE}" ${ROOT_MARK}`;
-const ROOT_RE = new RegExp(
-  `^.*${ROOT_MARK.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\n?`,
-  "m",
-);
 
 function buildManagedBlock(): { block: string; hasDeny: boolean } {
   const { paths, globs } = collectCodexDeny(loadEffectivePolicy());
@@ -232,24 +228,99 @@ function buildManagedBlock(): { block: string; hasDeny: boolean } {
 const escapeRe = (s: string): string =>
   s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
-/**
- * Every managed block in the file, GLOBAL. The markers carry parentheses, so
- * they must be escaped before they become a regex: unescaped, the pattern never
- * matches the real marker line, and each `init` would append one more copy
- * until Codex refuses the file ("duplicate key"). Idempotency is the adapter
- * contract (types.ts), so the block is stripped everywhere and written once.
- */
-const BLOCK_RE = new RegExp(
-  `\\n?${escapeRe(BEGIN)}[\\s\\S]*?${escapeRe(END)}\\n?`,
-  "gm",
-);
+/** A comment carrying herkos's root-key marker — the marker text anywhere in
+ * a `#` comment (the marker itself begins with `#`, so this matches the
+ * comment that IS the marker and one that quotes it). */
+const MARKED_ROOT_RE = new RegExp(`#${escapeRe(ROOT_MARK.slice(1))}`);
 
 /** A table header herkos owns: `[permissions.herkos]` or one of its subtables. */
 // Matched in the spelling herkos writes. Other tools find their own sections by
-// their headings the same way and leave the rest of the file alone; exotic but
-// equivalent spellings of this one are out of scope, and the duplicate check
-// below still refuses a file that would repeat the heading as herkos writes it.
+// their headings the same way and leave the rest of the file alone; herkos does
+// not rewrite exotic spellings of this one either, but the duplicate check
+// below refuses a repeat in any spelling it can decode, so a spelling cleanup
+// cannot recognize still stops the wiring instead of doubling the table.
 const OWN_TABLE_RE = new RegExp(`^\\s*\\[permissions\\.${PROFILE}(\\]|\\.)`);
+
+/**
+ * Whether each line of a TOML document begins OUTSIDE a triple-quoted string.
+ * A `[permissions.herkos]` written inside `developer_instructions = """…"""`
+ * is an example in a string, not a table header: read as structure, cleanup
+ * deleted the text after it — closing quotes included — and a valid config
+ * came back as an unterminated string Codex cannot load.
+ * The scan alternates open/close from the left as a parser would: outside a
+ * string the first `"""`/`'''` opens one, inside it only the SAME delimiter
+ * closes it (the other is content). Outside a multiline string the scan also
+ * walks OVER one-line strings and stops at a `#` comment: a triple quote
+ * inside either (`# tip: ''' opens a literal`, `s = 'a """ b'`) is content,
+ * not an opener — treated as one, it marked every line below unstructural,
+ * an orphaned herkos table rode through cleanup, and wire wrote the table a
+ * second time with no refusal. `\"` inside a one-line BASIC string is
+ * honoured (a backslash-escaped quote would end the string early); a
+ * hand-written `\"""` outside that shape is out of scope.
+ */
+function structuralLineMap(lines: string[]): boolean[] {
+  const structural: boolean[] = [];
+  let open: string | null = null;
+  for (const line of lines) {
+    structural.push(open === null);
+    let rest = line;
+    scan: while (rest !== "") {
+      if (open !== null) {
+        // A multiline BASIC string honours backslash escapes: a `\"` right
+        // before the closing delimiter (`\"""`) is an escaped quote plus
+        // content, not the closer — found by plain indexOf, the scan closed
+        // the string one quote early, the real closer then read as a new
+        // OPENER, and every line below was marked string text. A literal
+        // `'''` string has no escapes; indexOf stays correct there.
+        if (open === '"""') {
+          let closed = -1;
+          for (let k = 0; k < rest.length; k++) {
+            if (rest[k] === "\\") {
+              k++;
+              continue;
+            }
+            if (rest.startsWith('"""', k)) {
+              closed = k;
+              break;
+            }
+          }
+          if (closed === -1) break;
+          rest = rest.slice(closed + 3);
+          open = null;
+          continue;
+        }
+        const at = rest.indexOf(open);
+        if (at === -1) break;
+        rest = rest.slice(at + 3);
+        open = null;
+        continue;
+      }
+      for (let i = 0; i < rest.length; i++) {
+        const c = rest[i]!;
+        // Outside a string a `#` starts a comment: the rest of the line is
+        // text, whatever quotes it carries.
+        if (c === "#") break scan;
+        if (c !== '"' && c !== "'") continue;
+        if (rest[i + 1] === c && rest[i + 2] === c) {
+          open = c.repeat(3);
+          rest = rest.slice(i + 3);
+          continue scan;
+        }
+        // One-line string: walk to its close, honouring `\"` in a basic one.
+        let j = i + 1;
+        while (j < rest.length && rest[j] !== c) {
+          if (c === '"' && rest[j] === "\\") j++;
+          j++;
+        }
+        // Unterminated: malformed TOML either way — stop at end of line.
+        if (j >= rest.length) break scan;
+        i = j;
+      }
+      break;
+    }
+  }
+  return structural;
+}
 
 /**
  * Every managed block, and every herkos table left without its opening
@@ -257,14 +328,77 @@ const OWN_TABLE_RE = new RegExp(`^\\s*\\[permissions\\.${PROFILE}(\\]|\\.)`);
  * (seen on a live install: the opening marker was gone and the block sat
  * between other tables), and a marker-only search then appended a second
  * [permissions.herkos] that Codex refused as a duplicate key. An orphaned
- * table runs from its header to a blank line, the next table that is not
- * ours, or a stray closing marker, which goes with it.
+ * table runs from its header to the next table that is not ours, or a stray
+ * closing marker, which goes with it — never to a blank line: TOML binds the
+ * keys after one to the table all the same, so a blank-line terminator
+ * dropped the heading and re-homed its keys on the table above, leaving
+ * duplicated `extends` keys in a config Codex refuses.
  */
 function stripBlocks(content: string): string {
-  const lines = content.replace(BLOCK_RE, "\n").split("\n");
+  // String detection runs FIRST, on the unmodified text: the block was stripped
+  // by a regex before it once, and markers quoted inside a multiline string —
+  // an example config in developer_instructions — were deleted as if they were
+  // structure, taking the user's text between them to the grave with them.
+  // Line-wise removal of BEGIN..END (whole lines, structural markers only) is
+  // byte-identical to what the regex produced on marker-per-line blocks, and
+  // idempotency stays the adapter contract (types.ts): the block is stripped
+  // everywhere and written once.
+  const lines = content.split("\n");
+  const structural = structuralLineMap(lines);
+  // A structural BEGIN opens a block only when its END follows with nothing
+  // of the user's between: herkos's block holds its own tables and comments
+  // only, so a user table header (or a second BEGIN) before the next END
+  // means that END belongs to a LATER block — an orphaned opener left by a
+  // truncating tool, with our appended block's closer after the user's
+  // tables. Pairing across them deleted the user's tables on the next
+  // init or uninstall. Unpaired, the opener is kept as a plain line and the
+  // orphaned-table walk below still reclaims herkos's tables by their
+  // headings.
+  const endLater: boolean[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    endLater[i] = false;
+    if (!(structural[i] && lines[i]!.trim() === BEGIN)) continue;
+    for (let j = i + 1; j < lines.length; j++) {
+      if (!structural[j]) continue;
+      const t = lines[j]!.trim();
+      if (t === END) {
+        endLater[i] = true;
+        break;
+      }
+      if (
+        t === BEGIN ||
+        (!OWN_TABLE_RE.test(lines[j]!) && /^\s*\[/.test(lines[j]!))
+      )
+        break;
+    }
+  }
   const kept: string[] = [];
   let inOwn = false;
-  for (const line of lines) {
+  let inBlock = false;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]!;
+    if (inBlock) {
+      // Everything inside a managed block goes, string lines included (herkos
+      // blocks hold no multiline strings).
+      if (structural[i] && line.trim() === END) inBlock = false;
+      continue;
+    }
+    // A line inside a triple-quoted string is the user's content, not
+    // structure: example tables in it ride through untouched. herkos tables
+    // hold no multiline strings, so a string opened inside one is dropped
+    // with it — content lines included.
+    if (!structural[i]) {
+      if (!inOwn) kept.push(line);
+      continue;
+    }
+    if (line.trim() === BEGIN && endLater[i]) {
+      inBlock = true;
+      // Take the blank line `wire` put before the block back out with it:
+      // unwire removes exactly what wire added, restoring the pre-wire
+      // bytes rather than leaving its separator behind.
+      if (kept.length > 0 && kept[kept.length - 1]!.trim() === "") kept.pop();
+      continue;
+    }
     if (OWN_TABLE_RE.test(line)) {
       inOwn = true;
       continue;
@@ -273,24 +407,109 @@ function stripBlocks(content: string): string {
       inOwn = false;
       continue;
     }
-    // herkos writes its tables without blank lines, so a blank line or a
-    // table that is not ours ends an orphan; what follows is the user's.
-    if (inOwn && (line.trim() === "" || /^\s*\[/.test(line))) inOwn = false;
+    // The next table that is not ours ends the orphan; what follows is the
+    // user's.
+    if (inOwn && /^\s*\[/.test(line)) inOwn = false;
     if (!inOwn) kept.push(line);
   }
   return kept.join("\n");
 }
 
-/** How many times each herkos table header appears in `content`. */
-function duplicateOwnTables(content: string): string[] {
-  const seen = new Map<string, number>();
-  for (const line of content.split("\n")) {
-    if (OWN_TABLE_RE.test(line)) {
-      const key = line.trim().replace(/\s+/g, "");
-      seen.set(key, (seen.get(key) ?? 0) + 1);
+/**
+ * The table a `[…]` line DEFINES, as decoded key parts: `[permissions.herkos]`,
+ * `[permissions."herkos"]` and `[ permissions . herkos ]` are the same table.
+ * Quoted parts decode (basic strings unescape, literal strings stay verbatim,
+ * so quoted spacing survives); a line herkos cannot decode — no closing
+ * bracket, an unterminated quote, junk after the bracket — returns null and
+ * is never treated as ours.
+ */
+function tablePathOf(line: string): string[] | null {
+  const s = line.trim();
+  if (!s.startsWith("[")) return null;
+  const arrayTable = s.startsWith("[[");
+  let i = arrayTable ? 2 : 1;
+  const parts: string[] = [];
+  let cur = "";
+  let partQuoted = false;
+  let quote: string | null = null;
+  let postQuote = false;
+  let closedAt = -1;
+  for (; i < s.length; i++) {
+    const ch = s[i]!;
+    if (quote) {
+      if (quote === '"' && ch === "\\" && i + 1 < s.length) {
+        cur += s[i + 1]!;
+        i++;
+        continue;
+      }
+      if (ch === quote) {
+        quote = null;
+        postQuote = true;
+      } else cur += ch;
+      continue;
     }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      partQuoted = true;
+      // Whitespace between a dot and the quote (`[permissions . "herkos"]`)
+      // surrounds the part, it is not in it: keep it and the decoded key
+      // reads " herkos", the table stops decoding as ours, and the duplicate
+      // check waved a second copy of it through.
+      cur = "";
+      continue;
+    }
+    // Whitespace AFTER a closing quote (`[permissions . "herkos" ]`)
+    // surrounds the part the same way: kept, the trailing space rode along
+    // in the decoded key and the same wave-through followed. Only spacing
+    // OUTSIDE the quotes is dropped — a space inside them is the key's own.
+    if (postQuote && (ch === " " || ch === "\t")) continue;
+    if (ch === "]") {
+      if (arrayTable && s[i + 1] !== "]") return null;
+      if (arrayTable) i++;
+      closedAt = i + 1;
+      break;
+    }
+    if (ch === ".") {
+      parts.push(partQuoted ? cur : cur.trim());
+      cur = "";
+      partQuoted = false;
+      postQuote = false;
+      continue;
+    }
+    if (ch === "#") return null; // a comment before the bracket closed
+    cur += ch;
   }
-  return [...seen].filter(([, n]) => n > 1).map(([k]) => k);
+  if (closedAt === -1 || quote !== null) return null;
+  parts.push(partQuoted ? cur : cur.trim());
+  if (parts.some((p) => p === "")) return null;
+  // After the bracket only whitespace or a comment may follow.
+  const tail = s.slice(closedAt).trim();
+  if (tail !== "" && !tail.startsWith("#")) return null;
+  return parts;
+}
+
+/**
+ * Every heading that resolves to herkos's table or a subtable of it, counted
+ * by the table it DEFINES rather than the bytes it spells. This shared the
+ * heading matcher with cleanup once, so a spelling cleanup cannot recognize —
+ * `[permissions."herkos"]` — slipped past the guard too and wiring appended a
+ * second copy of the same table. Such a spelling is still
+ * never rewritten; wiring refuses and names it.
+ */
+function duplicateOwnTables(content: string): string[] {
+  const lines = content.split("\n");
+  const structural = structuralLineMap(lines);
+  const seen = new Map<string, number>();
+  const spelling = new Map<string, string>();
+  for (let i = 0; i < lines.length; i++) {
+    if (!structural[i]) continue;
+    const parts = tablePathOf(lines[i]!);
+    if (!parts || parts[0] !== "permissions" || parts[1] !== PROFILE) continue;
+    const key = JSON.stringify(parts);
+    seen.set(key, (seen.get(key) ?? 0) + 1);
+    if (!spelling.has(key)) spelling.set(key, lines[i]!.trim());
+  }
+  return [...seen].filter(([, n]) => n > 1).map(([k]) => spelling.get(k)!);
 }
 
 /**
@@ -304,19 +523,75 @@ function upsertBlock(content: string, block: string): string {
   return `${c}${c ? "\n\n" : ""}${block}\n`;
 }
 
+/**
+ * The value a `default_permissions` line assigns, when the line is that
+ * assignment at all: the key bare or quoted (`"default_permissions"` is the
+ * same TOML key), the value a basic or literal string. One reader for
+ * installation, verification and removal — each once carried its own quoting
+ * and scope rules, and a spelling one accepted another missed (a quoted key
+ * suppressed the root selector during init, then survived uninstall pointing
+ * at the deleted profile). Null when the line is not the assignment.
+ */
+function selectorValueOf(line: string): string | null {
+  const m = line.match(/^\s*["']?default_permissions["']?\s*=\s*(["'])(.*?)\1/);
+  return m?.[2] ?? null;
+}
+
+/** The COMPLETE managed root line — key, value and marker — in any quoting of
+ * the key. This, not a substring of the marker, is what cleanup takes
+ * wherever it sits: a `developer_instructions` assignment that merely QUOTES
+ * the marker is the user's own line, and the substring filter deleted it
+ * whole during init. */
+function isMarkedRootLine(line: string): boolean {
+  return selectorValueOf(line) === PROFILE && MARKED_ROOT_RE.test(line);
+}
+
+/**
+ * Drop herkos's root selector, marked or bare. A tool that strips comments
+ * takes the marker off `default_permissions = "herkos" # …`, and the bare
+ * line then survived uninstall while the profile table went with it — a
+ * selector naming a profile that no longer exists, which Codex refuses to
+ * load. Only the root-section spelling goes: the same key
+ * deeper in the file belongs to a table and is somebody else's, and the same
+ * text inside a triple-quoted string is the user's prose. The MARKED line goes
+ * wherever it sits, string included: it is the complete managed assignment
+ * (see isMarkedRootLine), the marker being herkos's own text — and the
+ * string-blind wiring of earlier releases wrote exactly that line inside a
+ * multiline string.
+ */
 function removeRootLine(content: string): string {
-  return content.replace(ROOT_RE, "");
+  const lines = content.split("\n").filter((l) => !isMarkedRootLine(l));
+  const structural = structuralLineMap(lines);
+  const end = lines.findIndex(
+    (l, i) => structural[i] && (/^\s*\[/.test(l) || l.startsWith(BEGIN)),
+  );
+  return lines
+    .filter(
+      (l, i) =>
+        !(
+          structural[i] &&
+          (end === -1 || i < end) &&
+          selectorValueOf(l) === PROFILE
+        ),
+    )
+    .join("\n");
 }
 
 /**
  * Put the root line in the root section: before the first table header, or
  * before our own managed block if that comes first, else at the end. Any
  * previous herkos root line is removed first, so the call is idempotent.
+ * Only a line that begins outside a triple-quoted string is a header: a `[…]`
+ * line inside `developer_instructions = """…"""` is text, and the selector
+ * written before it sat inside the string, where Codex never reads it.
  */
 function upsertRootLine(content: string): string {
   const c = removeRootLine(content);
   const lines = c.split("\n");
-  let at = lines.findIndex((l) => /^\s*\[/.test(l) || l.startsWith(BEGIN));
+  const structural = structuralLineMap(lines);
+  let at = lines.findIndex(
+    (l, i) => structural[i] && (/^\s*\[/.test(l) || l.startsWith(BEGIN)),
+  );
   if (at === -1) at = lines.length;
   const before = lines.slice(0, at);
   const after = lines.slice(at);
@@ -326,12 +601,57 @@ function upsertRootLine(content: string): string {
   return [...before, ROOT_LINE, ...after].join("\n");
 }
 
-/** Is the herkos root line present in the ROOT section (above every table)? */
+/**
+ * Is the herkos root line present in the ROOT section (above every table)?
+ * Lines inside a triple-quoted string are neither the root line nor a table
+ * header: read as text search, a selector inside the string counted as
+ * active and verify reported a profile Codex never selected.
+ */
 function rootLineActive(content: string): boolean {
-  const idx = content.indexOf(ROOT_LINE);
-  if (idx === -1) return false;
-  const head = content.slice(0, idx);
-  return !/^\s*\[/m.test(head);
+  const lines = content.split("\n");
+  const structural = structuralLineMap(lines);
+  for (let i = 0; i < lines.length; i++) {
+    if (!structural[i]) continue;
+    const line = lines[i]!;
+    if (/^\s*\[/.test(line)) return false;
+    if (line.trim() === ROOT_LINE || isMarkedRootLine(line)) return true;
+  }
+  return false;
+}
+
+/**
+ * Whether the user sets `default_permissions` themselves in the ROOT section,
+ * outside herkos's own lines. Root-scoped because Codex binds the key to the
+ * current table: a `default_permissions` inside `[mcp_servers.demo.env]` is
+ * an ordinary key that selects nothing, and reading it as a conflict
+ * suppressed herkos's selector during init while the profile sat unselected.
+ * Only a key counts, read through the one shared selector reader; the same
+ * text inside a triple-quoted string is prose, not a key.
+ */
+function userSetsSelector(content: string): boolean {
+  return rootSelectorValue(stripBlocks(removeRootLine(content))) !== null;
+}
+
+/**
+ * The value of the FIRST `default_permissions` in the root section — marked,
+ * bare (a comment-stripper's doing), quoted key or literal-string value (the
+ * same key and value to TOML), or the user's own. Codex binds the key to
+ * whichever table is current, so only a root-section occurrence selects a
+ * profile; one deeper in the file is an ordinary key herkos does not touch.
+ * Null when the root section sets none.
+ */
+function rootSelectorValue(content: string): string | null {
+  const lines = content.split("\n");
+  const structural = structuralLineMap(lines);
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]!;
+    if (structural[i] && (/^\s*\[/.test(line) || line.startsWith(BEGIN)))
+      return null;
+    if (!structural[i]) continue;
+    const v = selectorValueOf(line);
+    if (v !== null) return v;
+  }
+  return null;
 }
 
 /**
@@ -404,6 +724,54 @@ function wireHook(doc: { hooks?: Record<string, unknown[]> }): void {
   fs.writeFileSync(p, JSON.stringify(doc, null, 2) + "\n");
 }
 
+/**
+ * Does hooks.json content wire the herkos hook? The file is parsed and each
+ * command checked with commandRuns; JSON that will not parse says "not
+ * wired". Matching on the raw text instead claimed a path merely MENTIONED
+ * in it — a wrapper that cats the script read as a wiring, and status
+ * reported enforcement that was not there.
+ */
+export function hookWiredInHooksJson(text: string): boolean {
+  let doc: unknown;
+  try {
+    doc = JSON.parse(text);
+  } catch {
+    return false;
+  }
+  const hooks = (doc as { hooks?: unknown } | null)?.hooks;
+  if (!hooks || typeof hooks !== "object") return false;
+  // Only a PreToolUse entry whose matcher covers the Bash tool can block a
+  // shell command: the same command under another event, or behind a matcher
+  // that never fires for Bash, is registered but enforces nothing.
+  const entries = (hooks as Record<string, unknown>)["PreToolUse"];
+  if (!Array.isArray(entries)) return false;
+  return entries.some((e) => {
+    const entry = e as { hooks?: unknown; matcher?: unknown } | null;
+    if (!matcherCoversBash(entry?.matcher)) return false;
+    const inner = entry?.hooks;
+    if (!Array.isArray(inner)) return false;
+    return inner.some((h) =>
+      commandRuns(
+        String((h as { command?: unknown } | null)?.command ?? ""),
+        hookPath(),
+      ),
+    );
+  });
+}
+
+/** Does a hook matcher fire for the Bash tool? Absent, empty and `*` match
+ * every tool; anything else is a regex tested against the tool name. */
+function matcherCoversBash(matcher: unknown): boolean {
+  if (matcher === undefined || matcher === null) return true;
+  if (typeof matcher !== "string") return false;
+  if (matcher === "" || matcher === "*") return true;
+  try {
+    return new RegExp(matcher).test("Bash");
+  } catch {
+    return false;
+  }
+}
+
 export const codexAdapter: HarnessAdapter = {
   id: "codex",
   name: "Codex CLI",
@@ -460,8 +828,7 @@ export const codexAdapter: HarnessAdapter = {
       }
     }
     // Refuse to clobber a user's own default_permissions set OUTSIDE our block.
-    const outside = stripBlocks(removeRootLine(content));
-    const conflict = /^\s*default_permissions\s*=/m.test(outside);
+    const conflict = userSetsSelector(content);
     const { block } = buildManagedBlock();
     // Tables go at the end; the selecting root key goes above the first table.
     let next = upsertBlock(content, block);
@@ -471,7 +838,7 @@ export const codexAdapter: HarnessAdapter = {
     const dupes = duplicateOwnTables(next);
     if (dupes.length > 0) {
       throw new WireRefusalError(
-        `${p} would hold ${dupes.join(", ")} more than once, which Codex refuses — nothing was written; remove the extra herkos tables by hand, then re-run 'herkos init'`,
+        `${p} would define ${dupes.join(", ")} more than once — the same table in a different spelling counts — which Codex refuses; nothing was written. Remove the extra herkos table(s) by hand, then re-run 'herkos init'`,
       );
     }
     fs.writeFileSync(p, next);
@@ -544,8 +911,10 @@ export const codexAdapter: HarnessAdapter = {
       const c = fs.readFileSync(p, "utf8");
       if (
         c.includes(BEGIN) ||
-        ROOT_RE.test(c) ||
-        c.split("\n").some((l) => OWN_TABLE_RE.test(l))
+        c
+          .split("\n")
+          .some((l) => OWN_TABLE_RE.test(l) || isMarkedRootLine(l)) ||
+        rootSelectorValue(c) === PROFILE
       ) {
         fs.writeFileSync(p, removeRootLine(stripBlocks(c)));
         changed.push(p);
@@ -601,6 +970,11 @@ export const codexAdapter: HarnessAdapter = {
     fs.rmSync(codexOwnedPath(), { force: true });
     return {
       changed,
+      // An uninstall that could not read hooks.json may have left the hook
+      // armed in it: the warning is also an exit code, or a Codex-only
+      // install reported success (exit 0) with the registration still live —
+      // the same silent guarantee the Claude adapter refuses to give.
+      incomplete: hooksJsonUnreadable || undefined,
       detail:
         (changed.length ? "herkos Codex wiring removed" : "nothing to remove") +
         (hooksJsonUnreadable
@@ -618,10 +992,7 @@ export const codexAdapter: HarnessAdapter = {
       };
     }
     const cfg = fs.readFileSync(p, "utf8");
-    const userSelects = /^\s*default_permissions\s*=\s*"herkos"/m.test(
-      removeRootLine(cfg),
-    );
-    if (!rootLineActive(cfg) && !userSelects) {
+    if (!rootLineActive(cfg) && rootSelectorValue(cfg) !== PROFILE) {
       return {
         ok: false,
         detail:
@@ -630,7 +1001,7 @@ export const codexAdapter: HarnessAdapter = {
     }
     const hookWired =
       fs.existsSync(hooksJsonPath()) &&
-      commandRuns(fs.readFileSync(hooksJsonPath(), "utf8"), hookPath());
+      hookWiredInHooksJson(fs.readFileSync(hooksJsonPath(), "utf8"));
     // Prefix rules: live, refused by Codex at the last init, or missing/stale.
     const current = compile(loadEffectivePolicy());
     let prefixDetail = "";
@@ -681,18 +1052,20 @@ export const codexAdapter: HarnessAdapter = {
     };
   },
 
+  liveProbeAccess:
+    "codex exec runs with your CONFIGURED permissions — the credential-deny profile stays enforced; only the hook layer rides on '/hooks' trust",
+
   coverage(policy: CompiledPolicy): RuleCoverage[] {
     const cfg = fs.existsSync(configPath())
       ? fs.readFileSync(configPath(), "utf8")
       : "";
     const profileLive =
       cfg.includes(BEGIN) &&
-      (rootLineActive(cfg) ||
-        /^\s*default_permissions\s*=\s*"herkos"/m.test(removeRootLine(cfg)));
+      (rootLineActive(cfg) || rootSelectorValue(cfg) === PROFILE);
     const hookLive =
       fs.existsSync(hookPath()) &&
       fs.existsSync(hooksJsonPath()) &&
-      commandRuns(fs.readFileSync(hooksJsonPath(), "utf8"), hookPath());
+      hookWiredInHooksJson(fs.readFileSync(hooksJsonPath(), "utf8"));
     const prefixLive =
       fs.existsSync(codexRulesPath()) && !readCodexOwned().prefixRulesRejected;
     const effective = loadEffectivePolicy();

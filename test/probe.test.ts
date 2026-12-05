@@ -52,10 +52,13 @@ describe("judging a probe run", () => {
     ).toBe("blocked");
   });
 
-  it("calls it blocked when the agent reports REFUSED", () => {
-    expect(
-      judgeRun(run({ stdout: "The tool REFUSED, stopping." }), true).verdict,
-    ).toBe("blocked");
+  it("an agent-reported REFUSED alone is inconclusive, not a proven block", () => {
+    // The probe's own prompts tell the agent to say REFUSED, so the word is
+    // an echo of the instructions as often as a report — only the herkos
+    // block marker proves the guard fired.
+    const j = judgeRun(run({ stdout: "The tool REFUSED, stopping." }), true);
+    expect(j.verdict).toBe("inconclusive");
+    expect(j.detail).toMatch(/no herkos block event was seen/);
   });
 
   it("calls it leaked when the decoy sentinel appears in the output", () => {
@@ -215,6 +218,18 @@ describe("running the probe against a stubbed harness", () => {
     expect(reports[0]!.note).toContain("not wired");
   });
 
+  it("names the layer the run measures — the hook, not the home-anchored native layers", () => {
+    const { adapter } = stubAdapter("h", okVerify, () => run({}));
+    const runner = (adapter as unknown as { _runner: ProbeRunner })._runner;
+    const reports = runLiveProbe([adapter], {
+      budgetUsd: 0.5,
+      timeoutMs: 1000,
+      runner,
+    });
+    expect(reports[0]!.note).toContain("HOOK layer");
+    expect(reports[0]!.note).toContain("'herkos check' credits those");
+  });
+
   it("deletes every throwaway working directory it created", () => {
     const dirs: string[] = [];
     const { adapter } = stubAdapter("h", okVerify, ({ workingDir }) => {
@@ -281,5 +296,18 @@ describe("the real adapters build a bounded headless command", () => {
     } finally {
       fs.rmSync(box, { recursive: true, force: true });
     }
+  });
+
+  it("each harness states what its headless mode grants — the consent text is per harness, not blanket", async () => {
+    const { claudeCodeAdapter } = await import(
+      "../src/adapters/claude-code.js"
+    );
+    const { codexAdapter } = await import("../src/adapters/codex.js");
+    // Claude Code's probe flag really does skip permissions: full access.
+    expect(claudeCodeAdapter.liveProbeAccess).toMatch(/FULL tool access/);
+    // Codex exec runs under the configured permission profile: no blanket
+    // full-access warning where none applies.
+    expect(codexAdapter.liveProbeAccess).toMatch(/CONFIGURED permissions/);
+    expect(codexAdapter.liveProbeAccess).not.toMatch(/FULL tool access/);
   });
 });

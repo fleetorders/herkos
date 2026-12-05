@@ -20,7 +20,11 @@ import path from "node:path";
 import os from "node:os";
 import pc from "picocolors";
 import type { EffectivePolicy, Rule, UserPolicy } from "./policy.js";
-import { loadEffectivePolicy, userPolicyPath } from "./policy.js";
+import {
+  loadEffectivePolicy,
+  ruleHoldsPath,
+  userPolicyPath,
+} from "./policy.js";
 
 /**
  * A credential-shaped location herkos knows by convention. `probe` is the path,
@@ -41,7 +45,11 @@ export interface Candidate {
  * The catalogue. Generic, credential-shaped locations that are NOT in the
  * baseline (the baseline already covers SSH keys, cloud credentials, kube
  * config, .env files, .netrc/.npmrc/.pypirc, GnuPG, Docker and the keychain).
- * Grown by convention, never from any real machine's contents.
+ * Two candidates (`gcloud-adc`, `pypirc-home`) name files a baseline rule
+ * already covers while it is enabled — they exist for the case where the user
+ * disabled that rule, which is a sanctioned, per-id action; they are offered
+ * exactly then, and never while the covering rule holds. Grown by convention,
+ * never from any real machine's contents.
  */
 export const CANDIDATES: Candidate[] = [
   {
@@ -215,21 +223,32 @@ export const CANDIDATES: Candidate[] = [
 ];
 
 /**
- * Is a candidate already covered by an effective rule? Reuses the hook's own
- * substring semantics: a rule with a path fragment F covers this candidate when
- * F appears in one of the candidate's own path fragments (so the baseline
- * `.pypirc` covers the `.pypirc` candidate), or the candidate id is already a
- * rule id.
+ * Is a candidate already covered by an effective rule? Asked per rule, per
+ * spelling, through the same path+exclusion semantics the hook enforces
+ * (ruleHoldsPath): a rule covers a candidate spelling when it actually holds
+ * that token — a fragment flattened out of its rule loses the rule's
+ * `notPaths`, and an exclusion that carves the candidate's own spelling out
+ * left it protected on paper and open in fact. Only a BLOCKING rule covers:
+ * an open rule notices and still allows the read, so coverage by one left
+ * the candidate unnudged while its file stayed readable. EVERY spelling of
+ * the candidate must be covered, and the covering rules may differ: a rule
+ * protecting `.databrickscfg` alone left the candidate's
+ * `.databricks/token` spelling open, and one covered spelling used to
+ * suppress the whole candidate — the file the machine actually had went
+ * unnudged. The candidate id already being a rule id also counts (a rule
+ * with this id is the user's own take on the candidate).
  */
 function isCovered(candidate: Candidate, effective: EffectivePolicy): boolean {
   if (effective.rules.some((r) => r.id === candidate.rule.id)) return true;
   const mine = candidate.rule.paths ?? [];
-  for (const r of effective.rules) {
-    for (const frag of r.paths ?? []) {
-      if (mine.some((m) => m.includes(frag) || frag.includes(m))) return true;
-    }
-  }
-  return false;
+  return (
+    mine.length > 0 &&
+    mine.every((m) =>
+      effective.rules.some(
+        (r) => r.disposition !== "open" && ruleHoldsPath(r, m),
+      ),
+    )
+  );
 }
 
 export interface Discovery {
