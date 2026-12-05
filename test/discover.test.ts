@@ -118,6 +118,72 @@ describe("the candidate catalogue is generic and valid", () => {
     }
   });
 
+  it("is not covered by an ADVISORY rule — a notice does not protect the file", () => {
+    // An open-disposition rule covering every spelling of the candidate
+    // still ALLOWS the read; reading its fragments as coverage made the
+    // candidate disappear from discover while its file stayed readable.
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "herkos-home-"));
+    try {
+      fs.mkdirSync(path.join(home, ".databricks"), { recursive: true });
+      fs.writeFileSync(path.join(home, ".databricks", "token"), "secret");
+      fs.writeFileSync(
+        policyFile,
+        JSON.stringify({
+          rules: [
+            {
+              id: "databricks-note-only",
+              class: "credential-read",
+              disposition: "open",
+              description: "Databricks token (advisory)",
+              message: "you are reading the Databricks token",
+              paths: [".databrickscfg", ".databricks/token"],
+            },
+          ],
+        }),
+      );
+      const ids = discoverCandidates(loadEffectivePolicy(), home).map(
+        (d) => d.candidate.rule.id,
+      );
+      expect(ids).toContain("databricks-token");
+    } finally {
+      fs.rmSync(home, { recursive: true, force: true });
+      fs.rmSync(policyFile, { force: true });
+    }
+  });
+
+  it("is not covered by a rule whose own exclusion carves the candidate's spelling out", () => {
+    // Coverage must be asked per rule, not over fragments flattened out of
+    // their rules: a blocking rule that excludes the very token it names
+    // holds nothing on that spelling, and the flattened check used to count
+    // its fragment anyway.
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "herkos-home-"));
+    try {
+      fs.mkdirSync(path.join(home, ".databricks"), { recursive: true });
+      fs.writeFileSync(path.join(home, ".databricks", "token"), "secret");
+      fs.writeFileSync(
+        policyFile,
+        JSON.stringify({
+          rules: [
+            {
+              id: "databricks-carved",
+              class: "credential-read",
+              description: "Databricks config, token carved out",
+              paths: [".databrickscfg", ".databricks/token"],
+              notPaths: ["token$"],
+            },
+          ],
+        }),
+      );
+      const ids = discoverCandidates(loadEffectivePolicy(), home).map(
+        (d) => d.candidate.rule.id,
+      );
+      expect(ids).toContain("databricks-token");
+    } finally {
+      fs.rmSync(home, { recursive: true, force: true });
+      fs.rmSync(policyFile, { force: true });
+    }
+  });
+
   it("is not covered while ANY of its spellings is open — one protected path must not hide the candidate", () => {
     // A rule protecting `.databrickscfg` alone leaves the candidate's
     // `.databricks/token` spelling open; the file the machine actually has

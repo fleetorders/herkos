@@ -623,6 +623,20 @@ function checkPrefixes(rid: string, prefixes: unknown, errors: string[]): void {
   });
 }
 
+/** Does one path token fall under this rule's `paths`, its `notPaths`
+ * exclusions applied — the hook's own semantics for a single-token subject
+ * (the token is removed when an exclusion matches it, and a subject left with
+ * nothing does not fire the rule)? Shared by validation and `discover`'s
+ * coverage check, so "is this spelling protected" is answered one way. */
+export function ruleHoldsPath(rule: Rule, token: string): boolean {
+  const paths = rule.paths ?? [];
+  if (paths.length === 0) return false;
+  if (!grepMatches(paths.map(escapeERE).join("|"), token)) return false;
+  const notPaths = rule.notPaths ?? [];
+  if (notPaths.length === 0) return true;
+  return !grepMatches(notPaths.join("|"), token);
+}
+
 /** Does this rule match the text, by the hook's own evaluator (`grep -E`)? */
 function ruleMatches(rule: Rule, text: string): boolean {
   const matches = (input: string): boolean => {
@@ -849,18 +863,18 @@ export function validatePolicy(policy: EffectivePolicy): ValidationResult {
     });
     // An exclusion that swallows the rule's own fragment disables the rule for
     // every subject that fragment matches — `notPaths: ["."]` would pass every
-    // other check and silently turn the rule off. The probe is a token that
-    // merely CONTAINS the fragment, not the bare fragment text: exclusions
-    // apply per token at run time, and a narrow one may legitimately match the
-    // bare fragment itself (`paths: ["secrets/"]` with `notPaths: ["/$"]`
-    // allows `ls secrets/` while `cat secrets/prod/db.json` still blocks) —
-    // testing the bare text refused that policy and `init` wrote nothing.
-    // One glued probe shape is not enough either: fragment `.doc` with
-    // exclusion `\.docx$` matched the fabricated `x/.docx` and refused a
-    // rule that works — `report.doc` still fires, only `.docx` tokens are
-    // carved out. The disabling signature is an exclusion that matches
-    // fragment-bearing tokens in EVERY representative shape; matching one
-    // shape is just that exclusion being narrower than the rule.
+    // other check and silently turn the rule off. The probes are tokens that
+    // CONTAIN the fragment in every representative position — bare, prefixed,
+    // suffixed, both — not two shapes that share one fabricated `x/` prefix:
+    // `paths: ["reports/"]` with `notPaths: ["^x/"]` legitimately permits
+    // `x/reports/june.txt` while protecting `reports/june.txt`, and matching
+    // both `x/`-prefixed probes read as disabling. Exclusions apply per token
+    // at run time, and a narrow one may legitimately match the bare fragment
+    // itself (`paths: ["secrets/"]` with `notPaths: ["/$"]` allows
+    // `ls secrets/` while `cat secrets/prod/db.json` still blocks). The
+    // disabling signature is an exclusion that matches fragment-bearing
+    // tokens in EVERY position; matching some is that exclusion being
+    // narrower than the rule.
     if (errors.length === beforeMatchers) {
       const frags = (rule.paths ?? []).filter(
         (x): x is string => typeof x === "string" && x.length > 0,
@@ -870,7 +884,7 @@ export function validatePolicy(policy: EffectivePolicy): ValidationResult {
           (x): x is string => typeof x === "string" && x.length > 0,
         )) {
           for (const frag of frags) {
-            const shapes = [`x/${frag}`, `x/${frag}q`];
+            const shapes = [frag, `x/${frag}`, `${frag}q`, `x/${frag}q`];
             if (shapes.every((probe) => grepMatches(np, probe))) {
               errors.push(
                 `rule ${rid}: notPaths entry ${JSON.stringify(np)} matches the rule's own path fragment ${JSON.stringify(frag)} in every fragment-bearing token probed — it would disable the rule for every subject that fragment matches`,

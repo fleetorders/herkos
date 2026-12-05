@@ -502,6 +502,29 @@ describe("re-running init over an earlier install", () => {
     expect(commandRuns(`sh -c "${abs} --harness codex"`, abs)).toBe(true);
   });
 
+  it("a runner's script OPERAND is a filename, not source — only the exact match claims it", () => {
+    const abs = path.join(home, ".config", "herkos", "hook-claude-code.sh");
+    // Without a -c switch the quoted argument names the FILE sh is told to
+    // run: `sh '<abs> copy'` runs a different file whose name starts with
+    // ours. Claiming it credited a wiring that was never there and made
+    // uninstall delete someone else's registration.
+    expect(commandRuns(`sh "${abs} copy"`, abs)).toBe(false);
+    expect(commandRuns(`/bin/sh "${abs} copy"`, abs)).toBe(false);
+    expect(commandRuns(`exec "${abs} copy"`, abs)).toBe(false);
+    expect(commandRuns(`timeout 5 "${abs} copy"`, abs)).toBe(false);
+    // The exact filename operand is still ours, quoted or not.
+    expect(commandRuns(`sh "${abs}"`, abs)).toBe(true);
+    expect(commandRuns(`timeout 5 sh "${abs}"`, abs)).toBe(true);
+    // Source position keeps the boundary rules on every runner spelling.
+    expect(commandRuns(`sh -c "${abs} --harness codex"`, abs)).toBe(true);
+    expect(commandRuns(`/bin/bash -c "${abs} --harness codex"`, abs)).toBe(
+      true,
+    );
+    expect(commandRuns(`bash -lc "${abs} --flag"`, abs)).toBe(true);
+    // A source string that merely ENDS at our path invokes it too.
+    expect(commandRuns(`sh -c "source ${abs}"`, abs)).toBe(true);
+  });
+
   it("claims an invocation through a resolved interpreter path", () => {
     const abs = path.join(home, ".config", "herkos", "hook-claude-code.sh");
     expect(commandRuns(`/bin/sh ${abs}`, abs)).toBe(true);
@@ -639,5 +662,126 @@ describe("re-running init over an earlier install", () => {
     expect(out).toContain('trust_level = "trusted"\n\n# >>> herkos managed');
     codexAdapter.wire(compile(loadEffectivePolicy()));
     expect(fs.readFileSync(cfg, "utf8")).toBe(out); // idempotent
+  });
+
+  it("Codex: an orphaned opener does not pair with a LATER block's closer across the user's tables", () => {
+    // A truncating tool left the opening marker with no END; the first init
+    // kept it and appended a complete block. The next init (or uninstall)
+    // paired that orphan with the appended block's END and deleted every user
+    // table between them.
+    const cfg = path.join(process.env.CODEX_HOME!, "config.toml");
+    fs.writeFileSync(
+      cfg,
+      'model = "x"\n' +
+        "# >>> herkos managed (do not edit between markers) >>>\n" +
+        '[projects."/work/a"]\ntrust_level = "trusted"\n',
+    );
+    codexAdapter.wire(compile(loadEffectivePolicy()));
+    codexAdapter.wire(compile(loadEffectivePolicy())); // the next init
+    let out = fs.readFileSync(cfg, "utf8");
+    expect(out).toContain('[projects."/work/a"]');
+    expect(out).toContain('trust_level = "trusted"');
+    codexAdapter.unwire();
+    out = fs.readFileSync(cfg, "utf8");
+    expect(out).toContain('[projects."/work/a"]');
+    expect(out).toContain('trust_level = "trusted"');
+    // The appended block is gone; the orphaned opener itself stays by design
+    // (a truncated block keeps its marker line — it is not paired with
+    // anything, so nothing between it and the user's tables is touched).
+    expect(out).not.toContain("[permissions.herkos]");
+    expect(out).not.toContain("# <<< herkos managed");
+  });
+
+  it("Codex: a developer_instructions assignment quoting the root-key marker is the user's line", () => {
+    // The cleanup used to drop every line CONTAINING the marker; an
+    // assignment that quoted it went wholesale during init. Only the
+    // complete managed assignment goes, wherever it sits.
+    const cfg = path.join(process.env.CODEX_HOME!, "config.toml");
+    const quoted =
+      'developer_instructions = "mind the line default_permissions = \\"herkos\\" ' +
+      '# >>> herkos managed root key (see the herkos block at the end) <<<" \n';
+    const inner =
+      'notes = """\n' +
+      'default_permissions = "herkos" # >>> herkos managed root key (see the herkos block at the end) <<<\n' +
+      '"""\n';
+    fs.writeFileSync(cfg, 'model = "x"\n' + quoted + inner);
+    codexAdapter.wire(compile(loadEffectivePolicy()));
+    const out = fs.readFileSync(cfg, "utf8");
+    // The user's assignment quoting the marker survives whole…
+    expect(out).toContain("mind the line default_permissions");
+    // …while the historical managed line inside the string (exactly our own
+    // text, written by the string-blind wiring of an earlier release) goes:
+    // the only remaining managed root line is the one at root.
+    expect(
+      out.match(/^default_permissions = "herkos" # >>> herkos/m) ?? [],
+    ).toHaveLength(1);
+    expect(out).toContain('notes = """\n"""');
+    codexAdapter.unwire();
+    expect(fs.readFileSync(cfg, "utf8")).toContain(
+      "mind the line default_permissions",
+    );
+  });
+
+  it('Codex: refuses the same-table spelling with whitespace after the quoted key — `[permissions . "herkos" ]` decodes to ours', () => {
+    // The trailing space rode along in the decoded key, the duplicate check
+    // saw two DIFFERENT tables, and init appended a second copy of one Codex
+    // refuses to load.
+    const cfg = path.join(process.env.CODEX_HOME!, "config.toml");
+    const before = '[permissions . "herkos" ]\nextends = ":workspace"\n';
+    fs.writeFileSync(cfg, before);
+    expect(() => codexAdapter.wire(compile(loadEffectivePolicy()))).toThrow(
+      "more than once",
+    );
+    expect(fs.readFileSync(cfg, "utf8")).toBe(before);
+  });
+
+  it("Codex: a default_permissions inside a table selects nothing, so it is not a conflict", () => {
+    // Codex binds the key to the current table: a quoted key inside
+    // [mcp_servers.demo.env] is an ordinary key, and reading it as the user's
+    // own root selector suppressed herkos's during init — the profile sat
+    // defined but never selected.
+    const cfg = path.join(process.env.CODEX_HOME!, "config.toml");
+    fs.writeFileSync(
+      cfg,
+      '[mcp_servers.demo.env]\n"default_permissions" = "ask"\n',
+    );
+    const r = codexAdapter.wire(compile(loadEffectivePolicy()));
+    const out = fs.readFileSync(cfg, "utf8");
+    expect(out).toMatch(/^default_permissions = "herkos" /m);
+    expect(r.detail).not.toContain("you already set default_permissions");
+    expect(codexAdapter.verify().ok).toBe(true);
+  });
+
+  it("Codex: uninstall removes the root selector in every quoting of the key", () => {
+    // A quoted key (and a literal-string value) is the same selector to TOML;
+    // surviving uninstall it pointed at the profile table that went with it.
+    const cfg = path.join(process.env.CODEX_HOME!, "config.toml");
+    fs.writeFileSync(cfg, 'model = "x"\n');
+    codexAdapter.wire(compile(loadEffectivePolicy()));
+    fs.writeFileSync(
+      cfg,
+      fs
+        .readFileSync(cfg, "utf8")
+        .replace(
+          /^default_permissions = "herkos" # >>>.*$/m,
+          "\"default_permissions\" = 'herkos'",
+        ),
+    );
+    codexAdapter.unwire();
+    const out = fs.readFileSync(cfg, "utf8");
+    expect(out).not.toMatch(/default_permissions/);
+    expect(out).toContain('model = "x"');
+  });
+
+  it("Codex: uninstall over an unparseable hooks.json is incomplete, not success", () => {
+    // The warning was already printed; without `incomplete` a Codex-only
+    // install exited 0 with the registration possibly still armed.
+    codexAdapter.wire(compile(loadEffectivePolicy()));
+    const hp = path.join(process.env.CODEX_HOME!, "hooks.json");
+    fs.writeFileSync(hp, "{not json");
+    const r = codexAdapter.unwire();
+    expect(r.incomplete).toBe(true);
+    expect(r.detail).toMatch(/could not be parsed/);
+    expect(r.detail).toMatch(/re-run 'herkos uninstall'/);
   });
 });

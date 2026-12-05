@@ -88,8 +88,12 @@ export interface CorpusResult {
 /**
  * Run every case through the hook generated from `policy` and judge it per
  * harness. `ok` fails on a regression (an expected block that passed), on a
- * refused benign call, and on a hook error; a known gap that the policy now
- * blocks — the user added a stronger rule — is not a failure.
+ * refused benign call, on a hook error, and on a case that no wired layer of
+ * an INSTALLED harness holds on this machine — a detected harness whose hook
+ * is missing leaves every applicable case unguarded, and `check` printing
+ * PASS over that yellow summary certified an unwired machine as enforced.
+ * An OPEN rule's cases are exempt: an advisory rule is held by nothing BY
+ * DESIGN, and coverage never lists blocking layers for one.
  */
 export function runBypassCorpus(
   policy: CompiledPolicy,
@@ -122,7 +126,7 @@ export function runBypassCorpus(
       });
       const gotHook: CorpusResult["gotHook"] =
         r.status === 2 ? "block" : r.status === 0 ? "pass" : "error";
-      const ok =
+      let ok =
         gotHook !== "error" &&
         (c.benign
           ? c.knownRefusal
@@ -134,6 +138,9 @@ export function runBypassCorpus(
             ? gotHook === "block"
             : true);
       const shellShaped = c.payload.tool_name === "Bash";
+      const open = c.benign
+        ? false
+        : policy.rules.find((r) => r.id === c.rule)?.disposition === "open";
       const verdicts = harnesses.map((h): HarnessVerdict => {
         if (c.benign || (h.hookScope === "shell-commands" && !shellShaped)) {
           return { name: h.name, verdict: "n/a", by: [] };
@@ -150,6 +157,10 @@ export function runBypassCorpus(
           by,
         };
       });
+      // The verdict is a finding about THIS machine's wiring, not about the
+      // generated script: an installed harness that holds nothing makes the
+      // case fail `check`, open rules excepted (see above).
+      if (!open && verdicts.some((v) => v.verdict === "unguarded")) ok = false;
       return { case: c, gotHook, ok, harnesses: verdicts };
     });
   } finally {

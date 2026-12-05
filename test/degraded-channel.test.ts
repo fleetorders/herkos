@@ -1,4 +1,6 @@
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { describe, it, expect, afterEach } from "vitest";
 import { call, fireHook, isolateConfig, writeHook } from "./helpers.js";
@@ -99,6 +101,99 @@ describe("a degradation is heard, not only logged (docs/decisions.md, D-008)", (
     );
     // And it is sticky: the session marker a later call re-announces.
     expect(fs.existsSync(path.join(stateDir, "degraded-sess-excl"))).toBe(true);
+  });
+
+  it("degrades loudly when the FINAL re-check after exclusions cannot be evaluated — not silently allowed", () => {
+    // Once the pattern has matched and the exclusion carved its benign
+    // spellings out, the rule is re-tested on what remains; that re-test's
+    // grep error used to read as "nothing left" (`|| return 0`) and a
+    // MATCHED call went through with neither a block nor a DEGRADED line.
+    // The fake grep fails (exit 2) only on that one invocation: same rule
+    // pattern, stdin already reduced to the surviving tokens.
+    const real = spawnSync("sh", ["-c", "command -v grep"], {
+      encoding: "utf8",
+    }).stdout?.trim();
+    expect(real).toBeTruthy();
+    const bin = fs.mkdtempSync(path.join(os.tmpdir(), "herkos-refail-"));
+    fs.writeFileSync(
+      path.join(bin, "grep"),
+      [
+        "#!/bin/sh",
+        "in=$(cat)",
+        'pat=""',
+        'prev=""',
+        'for a in "$@"; do',
+        '  [ "$prev" = "-e" ] && pat="$a"',
+        '  prev="$a"',
+        "done",
+        'if [ "$pat" = "secrets/" ] && [ "$in" = "cat secrets/a" ]; then',
+        "  exit 2",
+        "fi",
+        `printf '%s' "$in" | exec ${real} "$@"`,
+        "",
+      ].join("\n"),
+      { mode: 0o755 },
+    );
+    try {
+      write({
+        rules: [
+          {
+            id: "no-secrets",
+            class: "credential-read",
+            description: "secrets dir",
+            paths: ["secrets/"],
+            notPaths: ["b$"],
+          },
+        ],
+      });
+      const env = {
+        ...process.env,
+        PATH: `${bin}${path.delimiter}${process.env.PATH}`,
+      };
+      const r = fireHook(
+        hookFor(),
+        call("Bash", { command: "cat secrets/a secrets/b" }),
+        env,
+        cc,
+      );
+      expect(r.exit).toBe(0);
+      expect(r.stderr).toContain(
+        "rule no-secrets pattern could not be re-evaluated after exclusions",
+      );
+      expect(r.stderr).not.toContain("BLOCKED");
+      expect(systemMessage(r.stdout)).toContain(
+        "could not be re-evaluated after exclusions",
+      );
+
+      // The same guard holds on the notice path: an OPEN rule whose final
+      // re-check cannot be evaluated sends no notice and says so.
+      write({
+        rules: [
+          {
+            id: "note-secrets",
+            class: "note",
+            disposition: "open",
+            description: "near secrets",
+            message: "you are near the secrets directory",
+            paths: ["secrets/"],
+            notPaths: ["b$"],
+          },
+        ],
+      });
+      const n = fireHook(
+        hookFor(),
+        call("Bash", { command: "cat secrets/a secrets/b" }),
+        env,
+        cc,
+      );
+      expect(n.exit).toBe(0);
+      expect(n.stderr).toContain(
+        "rule note-secrets pattern could not be re-evaluated after exclusions",
+      );
+      expect(n.stderr).not.toContain("herkos NOTICE (rule note-secrets)");
+    } finally {
+      fs.rmSync(bin, { recursive: true, force: true });
+    }
   });
 
   it("an OPEN rule's broken exclusion degrades too — a notice decided by a pattern that cannot be read is not sent", () => {

@@ -408,6 +408,19 @@ describe("notPaths exclusions", () => {
     expect(v.errors).toEqual([]);
   });
 
+  it("accept an exclusion anchored to a prefix the probes fabricated — ^x/ does not disable a reports/ rule", () => {
+    // Both probe shapes used to start `x/`, so `^x/` matched every one of
+    // them and a working policy read as self-disabling: the exclusion
+    // legitimately permits `x/reports/june.txt` while `reports/june.txt`
+    // (and every token not under x/) still blocks. The probes now represent
+    // the fragment in every position — bare, prefixed, suffixed, both — and
+    // disabling means matching ALL of them.
+    const v = validatePolicy(
+      ruleWith({ paths: ["reports/"], notPaths: ["^x/"] }),
+    );
+    expect(v.errors).toEqual([]);
+  });
+
   it("accept the baseline dotenv exclusion — it must not swallow the dotenv fragment", () => {
     const dotenv = BASELINE.find((r) => r.id === "dotenv-files")!;
     const v = validatePolicy({

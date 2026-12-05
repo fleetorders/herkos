@@ -66,6 +66,30 @@ describe("a corrupt harness settings file is a diagnosis, not a crash", () => {
       '{"hooks":{"PreToolUse":{}}}',
       /"hooks.PreToolUse" is an object, not a list/,
     ],
+    // And the ENTRIES inside a well-formed list, at the same strictness wire
+    // refuses by: a null entry parses as JSON, passed the list check, and
+    // crashed verify's isOurs reading `entry.hooks` — a diagnosis belongs
+    // there instead.
+    [
+      "a null entry inside PreToolUse",
+      '{"hooks":{"PreToolUse":[null]}}',
+      /"hooks.PreToolUse" holds null, not an entry object/,
+    ],
+    [
+      "a string entry inside PreToolUse",
+      '{"hooks":{"PreToolUse":["x"]}}',
+      /"hooks.PreToolUse" holds a string, not an entry object/,
+    ],
+    [
+      "an entry whose hooks is an object, not a list",
+      '{"hooks":{"PreToolUse":[{"matcher":"*","hooks":{}}]}}',
+      /an entry whose 'hooks' is not a list of objects/,
+    ],
+    [
+      "an entry whose hooks list holds a null",
+      '{"hooks":{"PreToolUse":[{"matcher":"*","hooks":[null]}]}}',
+      /an entry whose 'hooks' is not a list of objects/,
+    ],
   ];
 
   // verify() needs the hook file to exist before it reads the settings, or it

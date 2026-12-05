@@ -204,10 +204,6 @@ function parseVersion(
 const ROOT_MARK =
   "# >>> herkos managed root key (see the herkos block at the end) <<<";
 const ROOT_LINE = `default_permissions = "${PROFILE}" ${ROOT_MARK}`;
-const ROOT_RE = new RegExp(
-  `^.*${ROOT_MARK.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\n?`,
-  "m",
-);
 
 function buildManagedBlock(): { block: string; hasDeny: boolean } {
   const { paths, globs } = collectCodexDeny(loadEffectivePolicy());
@@ -231,6 +227,11 @@ function buildManagedBlock(): { block: string; hasDeny: boolean } {
 
 const escapeRe = (s: string): string =>
   s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+/** A comment carrying herkos's root-key marker — the marker text anywhere in
+ * a `#` comment (the marker itself begins with `#`, so this matches the
+ * comment that IS the marker and one that quotes it). */
+const MARKED_ROOT_RE = new RegExp(`#${escapeRe(ROOT_MARK.slice(1))}`);
 
 /** A table header herkos owns: `[permissions.herkos]` or one of its subtables. */
 // Matched in the spelling herkos writes. Other tools find their own sections by
@@ -344,14 +345,32 @@ function stripBlocks(content: string): string {
   // everywhere and written once.
   const lines = content.split("\n");
   const structural = structuralLineMap(lines);
-  // A structural BEGIN opens a block only when a structural END still follows:
-  // a truncated block (a tool deleted the tail) keeps its marker line, and the
-  // orphaned-table walk below still reclaims the tables by their headings.
+  // A structural BEGIN opens a block only when its END follows with nothing
+  // of the user's between: herkos's block holds its own tables and comments
+  // only, so a user table header (or a second BEGIN) before the next END
+  // means that END belongs to a LATER block — an orphaned opener left by a
+  // truncating tool, with our appended block's closer after the user's
+  // tables. Pairing across them deleted the user's tables on the next
+  // init or uninstall. Unpaired, the opener is kept as a plain line and the
+  // orphaned-table walk below still reclaims herkos's tables by their
+  // headings.
   const endLater: boolean[] = [];
-  let sawEnd = false;
-  for (let i = lines.length - 1; i >= 0; i--) {
-    endLater[i] = sawEnd;
-    if (structural[i] && lines[i]!.trim() === END) sawEnd = true;
+  for (let i = 0; i < lines.length; i++) {
+    endLater[i] = false;
+    if (!(structural[i] && lines[i]!.trim() === BEGIN)) continue;
+    for (let j = i + 1; j < lines.length; j++) {
+      if (!structural[j]) continue;
+      const t = lines[j]!.trim();
+      if (t === END) {
+        endLater[i] = true;
+        break;
+      }
+      if (
+        t === BEGIN ||
+        (!OWN_TABLE_RE.test(lines[j]!) && /^\s*\[/.test(lines[j]!))
+      )
+        break;
+    }
   }
   const kept: string[] = [];
   let inOwn = false;
@@ -413,6 +432,7 @@ function tablePathOf(line: string): string[] | null {
   let cur = "";
   let partQuoted = false;
   let quote: string | null = null;
+  let postQuote = false;
   let closedAt = -1;
   for (; i < s.length; i++) {
     const ch = s[i]!;
@@ -422,8 +442,10 @@ function tablePathOf(line: string): string[] | null {
         i++;
         continue;
       }
-      if (ch === quote) quote = null;
-      else cur += ch;
+      if (ch === quote) {
+        quote = null;
+        postQuote = true;
+      } else cur += ch;
       continue;
     }
     if (ch === '"' || ch === "'") {
@@ -436,6 +458,11 @@ function tablePathOf(line: string): string[] | null {
       cur = "";
       continue;
     }
+    // Whitespace AFTER a closing quote (`[permissions . "herkos" ]`)
+    // surrounds the part the same way: kept, the trailing space rode along
+    // in the decoded key and the same wave-through followed. Only spacing
+    // OUTSIDE the quotes is dropped — a space inside them is the key's own.
+    if (postQuote && (ch === " " || ch === "\t")) continue;
     if (ch === "]") {
       if (arrayTable && s[i + 1] !== "]") return null;
       if (arrayTable) i++;
@@ -446,6 +473,7 @@ function tablePathOf(line: string): string[] | null {
       parts.push(partQuoted ? cur : cur.trim());
       cur = "";
       partQuoted = false;
+      postQuote = false;
       continue;
     }
     if (ch === "#") return null; // a comment before the bracket closed
@@ -496,6 +524,29 @@ function upsertBlock(content: string, block: string): string {
 }
 
 /**
+ * The value a `default_permissions` line assigns, when the line is that
+ * assignment at all: the key bare or quoted (`"default_permissions"` is the
+ * same TOML key), the value a basic or literal string. One reader for
+ * installation, verification and removal — each once carried its own quoting
+ * and scope rules, and a spelling one accepted another missed (a quoted key
+ * suppressed the root selector during init, then survived uninstall pointing
+ * at the deleted profile). Null when the line is not the assignment.
+ */
+function selectorValueOf(line: string): string | null {
+  const m = line.match(/^\s*["']?default_permissions["']?\s*=\s*(["'])(.*?)\1/);
+  return m?.[2] ?? null;
+}
+
+/** The COMPLETE managed root line — key, value and marker — in any quoting of
+ * the key. This, not a substring of the marker, is what cleanup takes
+ * wherever it sits: a `developer_instructions` assignment that merely QUOTES
+ * the marker is the user's own line, and the substring filter deleted it
+ * whole during init. */
+function isMarkedRootLine(line: string): boolean {
+  return selectorValueOf(line) === PROFILE && MARKED_ROOT_RE.test(line);
+}
+
+/**
  * Drop herkos's root selector, marked or bare. A tool that strips comments
  * takes the marker off `default_permissions = "herkos" # …`, and the bare
  * line then survived uninstall while the profile table went with it — a
@@ -503,19 +554,25 @@ function upsertBlock(content: string, block: string): string {
  * load. Only the root-section spelling goes: the same key
  * deeper in the file belongs to a table and is somebody else's, and the same
  * text inside a triple-quoted string is the user's prose. The MARKED line goes
- * wherever it sits, string included: the marker is herkos's own text, and the
- * string-blind wiring of earlier releases wrote it inside a multiline string.
+ * wherever it sits, string included: it is the complete managed assignment
+ * (see isMarkedRootLine), the marker being herkos's own text — and the
+ * string-blind wiring of earlier releases wrote exactly that line inside a
+ * multiline string.
  */
 function removeRootLine(content: string): string {
-  const lines = content.split("\n").filter((l) => !l.includes(ROOT_MARK));
+  const lines = content.split("\n").filter((l) => !isMarkedRootLine(l));
   const structural = structuralLineMap(lines);
   const end = lines.findIndex(
     (l, i) => structural[i] && (/^\s*\[/.test(l) || l.startsWith(BEGIN)),
   );
-  const bare = /^\s*default_permissions\s*=\s*"herkos"\s*(?:#.*)?$/;
   return lines
     .filter(
-      (l, i) => !(structural[i] && (end === -1 || i < end) && bare.test(l)),
+      (l, i) =>
+        !(
+          structural[i] &&
+          (end === -1 || i < end) &&
+          selectorValueOf(l) === PROFILE
+        ),
     )
     .join("\n");
 }
@@ -557,33 +614,31 @@ function rootLineActive(content: string): boolean {
     if (!structural[i]) continue;
     const line = lines[i]!;
     if (/^\s*\[/.test(line)) return false;
-    if (line.trim() === ROOT_LINE) return true;
+    if (line.trim() === ROOT_LINE || isMarkedRootLine(line)) return true;
   }
   return false;
 }
 
 /**
- * Whether the user sets `default_permissions` themselves, outside herkos's
- * own lines. Only a key counts: the same text inside a triple-quoted string
- * is prose, and reading it as a key left the profile unselected. A QUOTED
- * key — `"default_permissions" = …` — is the same TOML key as the bare
- * spelling: missing it read as "no conflict", init appended its own selector,
- * and Codex refused the file for a duplicate root key.
+ * Whether the user sets `default_permissions` themselves in the ROOT section,
+ * outside herkos's own lines. Root-scoped because Codex binds the key to the
+ * current table: a `default_permissions` inside `[mcp_servers.demo.env]` is
+ * an ordinary key that selects nothing, and reading it as a conflict
+ * suppressed herkos's selector during init while the profile sat unselected.
+ * Only a key counts, read through the one shared selector reader; the same
+ * text inside a triple-quoted string is prose, not a key.
  */
 function userSetsSelector(content: string): boolean {
-  const lines = stripBlocks(removeRootLine(content)).split("\n");
-  const structural = structuralLineMap(lines);
-  return lines.some(
-    (l, i) => structural[i] && /^\s*["']?default_permissions["']?\s*=/.test(l),
-  );
+  return rootSelectorValue(stripBlocks(removeRootLine(content))) !== null;
 }
 
 /**
  * The value of the FIRST `default_permissions` in the root section — marked,
- * bare (a comment-stripper's doing), quoted (same key to TOML), or the
- * user's own. Codex binds the key to whichever table is current, so only a
- * root-section occurrence selects a profile; one deeper in the file is an
- * ordinary key herkos does not touch. Null when the root section sets none.
+ * bare (a comment-stripper's doing), quoted key or literal-string value (the
+ * same key and value to TOML), or the user's own. Codex binds the key to
+ * whichever table is current, so only a root-section occurrence selects a
+ * profile; one deeper in the file is an ordinary key herkos does not touch.
+ * Null when the root section sets none.
  */
 function rootSelectorValue(content: string): string | null {
   const lines = content.split("\n");
@@ -593,8 +648,8 @@ function rootSelectorValue(content: string): string | null {
     if (structural[i] && (/^\s*\[/.test(line) || line.startsWith(BEGIN)))
       return null;
     if (!structural[i]) continue;
-    const m = line.match(/^\s*["']?default_permissions["']?\s*=\s*"([^"]*)"/);
-    if (m) return m[1]!;
+    const v = selectorValueOf(line);
+    if (v !== null) return v;
   }
   return null;
 }
@@ -856,8 +911,9 @@ export const codexAdapter: HarnessAdapter = {
       const c = fs.readFileSync(p, "utf8");
       if (
         c.includes(BEGIN) ||
-        ROOT_RE.test(c) ||
-        c.split("\n").some((l) => OWN_TABLE_RE.test(l)) ||
+        c
+          .split("\n")
+          .some((l) => OWN_TABLE_RE.test(l) || isMarkedRootLine(l)) ||
         rootSelectorValue(c) === PROFILE
       ) {
         fs.writeFileSync(p, removeRootLine(stripBlocks(c)));
@@ -914,6 +970,11 @@ export const codexAdapter: HarnessAdapter = {
     fs.rmSync(codexOwnedPath(), { force: true });
     return {
       changed,
+      // An uninstall that could not read hooks.json may have left the hook
+      // armed in it: the warning is also an exit code, or a Codex-only
+      // install reported success (exit 0) with the registration still live —
+      // the same silent guarantee the Claude adapter refuses to give.
+      incomplete: hooksJsonUnreadable || undefined,
       detail:
         (changed.length ? "herkos Codex wiring removed" : "nothing to remove") +
         (hooksJsonUnreadable

@@ -134,6 +134,25 @@ function noExec(words: string[], idx: number): boolean {
   return /^-[A-Za-z]*n[A-Za-z]*$/.test(w);
 }
 
+/** Is the word at `idx` a shell's take-source switch (`sh -c '…'`)? The word
+ * after one is shell SOURCE — `sh -c '/path/hook.sh --flag'` invokes our
+ * path — while the word after a runner with NO such switch is the script's
+ * FILENAME: `sh '/path/hook.sh copy'` asks sh to run a DIFFERENT file whose
+ * name starts with ours, and claiming it made coverage credit a wiring that
+ * was never there and uninstall delete a registration that was never ours.
+ * Judged against the nearest runner before it, like noExec. */
+function isSourceSwitch(words: string[], idx: number): boolean {
+  const w = words[idx]!;
+  let owner = "";
+  for (let k = idx - 1; k >= 0; k--) {
+    if (isRunnerWord(words[k]!)) {
+      owner = words[k]!;
+      break;
+    }
+  }
+  return isShellWord(owner) && /^-[A-Za-z]*c[A-Za-z]*$/.test(w);
+}
+
 /**
  * Does a registered command run the script at `abs`, in any spelling? The
  * path must stand in command position — the first word of a segment, or the
@@ -215,9 +234,12 @@ export function commandRuns(command: string, abs: string): boolean {
         // An assignment word (`HOOK=/path/hook.sh echo`) names the path as
         // a VALUE; it never runs it.
         if (ASSIGNMENT.test(word)) return false;
-        // As a runner's ARGUMENT the old boundary rules stand: the word can
-        // be shell source (`sh -c '"$abs" --harness x'`), where our path
-        // plus a space plus more words is exactly an invocation.
+        // As a runner's ARGUMENT the old boundary rules stand for shell
+        // SOURCE (`sh -c '"$abs" --harness x'`), where our path plus a space
+        // plus more words is exactly an invocation. Any other argument is
+        // the script's FILENAME operand and needs the exact match: a word
+        // that merely starts at our path (`sh "<abs> copy"`) names a
+        // different file.
         const claimsArg =
           word === s ||
           (word.startsWith(s) && !pathChar.test(word[s.length] ?? "")) ||
@@ -240,6 +262,10 @@ export function commandRuns(command: string, abs: string): boolean {
         }
         if (!claimsArg) return false;
         if (!isRunnerWord(words[0]!)) return false;
+        const source = words
+          .slice(1, i)
+          .some((_, j) => isSourceSwitch(words, j + 1));
+        if (!source && word !== s) return false;
         return words
           .slice(1, i)
           .every((w, j) => isRunnerArgument(w) && !noExec(words, j + 1));
@@ -515,7 +541,11 @@ function readSettingsForWire(sp: string): {
         );
       }
       for (const entry of entries) {
-        if (typeof entry !== "object" || entry === null) {
+        if (
+          typeof entry !== "object" ||
+          entry === null ||
+          Array.isArray(entry)
+        ) {
           throw new WireRefusalError(
             `your settings.json has a non-object entry in 'hooks.${event}' — herkos cannot merge into that; fix or remove it, then re-run 'herkos init'`,
           );
@@ -524,7 +554,9 @@ function readSettingsForWire(sp: string): {
         if (inner === undefined) continue;
         if (
           !Array.isArray(inner) ||
-          inner.some((h) => typeof h !== "object" || h === null)
+          inner.some(
+            (h) => typeof h !== "object" || h === null || Array.isArray(h),
+          )
         ) {
           throw new WireRefusalError(
             `your settings.json has an entry in 'hooks.${event}' whose 'hooks' is not a list of objects — herkos cannot merge into that; fix or remove it, then re-run 'herkos init'`,
@@ -567,7 +599,10 @@ function readSettingsForWire(sp: string): {
  * covers SHAPE, not just syntax: `{"hooks":{"PreToolUse":{}}}` parses as JSON
  * but its event value is not a list, and reading it as one crashed status
  * ("filter is not a function") and uninstall ("entries is not iterable").
- * Valid JSON of the wrong shape is just as unreadable to herkos.
+ * The entries INSIDE the list get the same gate `wire` refuses by ("a null
+ * entry", "an entry whose hooks is not a list of objects") — `verify` reads
+ * `entry.hooks` on each of them. Valid JSON of the wrong shape is just as
+ * unreadable to herkos.
  */
 function readSettingsForRead(
   sp: string,
@@ -605,6 +640,33 @@ function readSettingsForRead(
           kind: "broken",
           reason: `"hooks.${event}" is ${describeValue(entries)}, not a list`,
         };
+      }
+      // The entries too, at the same strictness `wire` refuses: a `null` in
+      // the list parses as JSON and passes the list check, then crashed
+      // verify's isOurs reading `entry.hooks` — a diagnosis belongs there
+      // instead ("settings of the wrong shape are a diagnosis, not a crash").
+      for (const entry of entries) {
+        if (
+          typeof entry !== "object" ||
+          entry === null ||
+          Array.isArray(entry)
+        ) {
+          return {
+            kind: "broken",
+            reason: `"hooks.${event}" holds ${describeValue(entry)}, not an entry object`,
+          };
+        }
+        const inner: unknown = (entry as { hooks?: unknown }).hooks;
+        if (inner === undefined) continue;
+        if (
+          !Array.isArray(inner) ||
+          inner.some((h) => typeof h !== "object" || h === null)
+        ) {
+          return {
+            kind: "broken",
+            reason: `"hooks.${event}" holds an entry whose 'hooks' is not a list of objects`,
+          };
+        }
       }
     }
   }
@@ -893,9 +955,10 @@ remaining_tokens() {
 # remaining_tokens' to perform — the semantics live there, once.) Match →
 # block, naming the rule. No match → fall
 # through. grep itself failing (bad regex, exit >= 2) degrades LOUDLY — on
-# EITHER pattern: the rule's own or its exclusion, since an unevaluable
-# exclusion would otherwise flip verdicts silently (exit 2 reads as "no
-# match", the rule fires as if the carve-out did not exist). The exclusion is
+# EVERY pattern it evaluates: the rule's own, its exclusion, and the re-test
+# of the rule against what the exclusions left standing (the re-test's grep
+# error read as "nothing left" and silently allowed a matched call — exit 1
+# and an evaluation error are different verdicts). The exclusion is
 # evaluated only once the pattern has matched: this hook runs on every tool
 # call, one grep per rule per call is the floor, and on a call the pattern
 # does not match there is no verdict for a broken exclusion to flip. That one
@@ -914,7 +977,13 @@ enforce() {
       return 0
     fi
     rest=$(remaining_tokens "$4" "$6")
-    printf '%s' "$rest" | grep -Eq -e "$5" 2>/dev/null || return 0
+    printf '%s' "$rest" | grep -Eq -e "$5" 2>/dev/null
+    rrc=$?
+    if [ "$rrc" -ge 2 ]; then
+      degrade "rule $1 pattern could not be re-evaluated after exclusions (grep exit $rrc) — that rule is OFF for this call. Run 'herkos validate'."
+      return 0
+    fi
+    [ "$rrc" -eq 1 ] && return 0
   fi
   if [ "$rc" -eq 0 ]; then
     log_block "$1"
@@ -949,7 +1018,13 @@ notice() {
       return 0
     fi
     rest=$(remaining_tokens "$4" "$6")
-    printf '%s' "$rest" | grep -Eq -e "$5" 2>/dev/null || return 0
+    printf '%s' "$rest" | grep -Eq -e "$5" 2>/dev/null
+    rrc=$?
+    if [ "$rrc" -ge 2 ]; then
+      degrade "rule $1 pattern could not be re-evaluated after exclusions (grep exit $rrc) — no notice for this call. Run 'herkos validate'."
+      return 0
+    fi
+    [ "$rrc" -eq 1 ] && return 0
   fi
   if [ "$rc" -eq 0 ]; then
     printf 'herkos NOTICE (rule %s): %s\\n' "$1" "$2" >&2
