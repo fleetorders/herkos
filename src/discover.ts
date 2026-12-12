@@ -240,7 +240,16 @@ export const CANDIDATES: Candidate[] = [
  */
 function isCovered(candidate: Candidate, effective: EffectivePolicy): boolean {
   if (effective.rules.some((r) => r.id === candidate.rule.id)) return true;
-  const mine = candidate.rule.paths ?? [];
+  // The spellings that must be held are the rule's own paths PLUS the probed
+  // path — the file whose existence made this candidate real. The cargo
+  // candidate protects the FRAGMENT `.cargo/credentials` while probing
+  // `.cargo/credentials.toml`: a rule holding the fragment but excluding
+  // `.toml` files passed the fragment test and suppressed the candidate,
+  // while the file on the machine matched the exclusion and sat open.
+  // Testing a shortened path certified a file the rule never held.
+  const mine = [...(candidate.rule.paths ?? [])];
+  if (candidate.probe && !mine.includes(candidate.probe))
+    mine.push(candidate.probe);
   return (
     mine.length > 0 &&
     mine.every((m) =>

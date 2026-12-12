@@ -345,15 +345,22 @@ describe("notPaths exclusions", () => {
     ).toBe(true);
   });
 
-  it("are refused when one would swallow the rule's own path fragment", () => {
+  it("warn, never refuse, when every probed shape matches — four samples cannot prove the rule disabled", () => {
+    // `notPaths: ["."]` swallowing the fragment in every position is the
+    // classic self-disabling typo, but the probe is four sample tokens:
+    // `paths: ["reports/"]` with `notPaths: ["[^0-9]$"]` matches every
+    // sample (each ends in `/` or `q`) while `reports/123` stays protected.
+    // Refusing that rejected a working never-list on the strength of the
+    // samples; the suspicion is named as a warning instead.
     const v = validatePolicy(ruleWith({ paths: ["/.env"], notPaths: ["."] }));
     expect(
-      v.errors.some(
-        (e) =>
-          e.includes("test-rule") &&
-          e.includes("matches the rule's own path fragment"),
+      v.warnings.some(
+        (w) =>
+          w.includes("test-rule") &&
+          w.includes("matches the rule's own path fragment"),
       ),
     ).toBe(true);
+    expect(v.errors.some((e) => e.includes("path fragment"))).toBe(false);
   });
 
   it("are refused with the reason when grep stalls on the probe — a stalled grep is no verdict", () => {

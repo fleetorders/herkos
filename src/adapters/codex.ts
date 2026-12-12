@@ -323,6 +323,20 @@ function structuralLineMap(lines: string[]): boolean[] {
 }
 
 /**
+ * A table header that belongs to herkos's profile. Strict — the spelling
+ * `wire` itself writes — on the WIRE path: herkos does not rewrite an
+ * exotic spelling, it refuses instead (see duplicateOwnTables). Any
+ * DECODABLE spelling on the UNWIRE path: `[permissions."herkos"]` is the
+ * same table herkos installed, re-quoted by a rewriting tool, and leaving
+ * it behind while taking its selector orphaned a profile nothing selected.
+ */
+function isOwnTableLine(line: string, anySpelling: boolean): boolean {
+  if (!anySpelling) return OWN_TABLE_RE.test(line);
+  const parts = tablePathOf(line);
+  return parts !== null && parts[0] === "permissions" && parts[1] === PROFILE;
+}
+
+/**
  * Every managed block, and every herkos table left without its opening
  * marker. A tool that rewrites config.toml can drop comments and move tables
  * (seen on a live install: the opening marker was gone and the block sat
@@ -334,7 +348,7 @@ function structuralLineMap(lines: string[]): boolean[] {
  * dropped the heading and re-homed its keys on the table above, leaving
  * duplicated `extends` keys in a config Codex refuses.
  */
-function stripBlocks(content: string): string {
+function stripBlocks(content: string, anySpelling = false): string {
   // String detection runs FIRST, on the unmodified text: the block was stripped
   // by a regex before it once, and markers quoted inside a multiline string —
   // an example config in developer_instructions — were deleted as if they were
@@ -367,7 +381,7 @@ function stripBlocks(content: string): string {
       }
       if (
         t === BEGIN ||
-        (!OWN_TABLE_RE.test(lines[j]!) && /^\s*\[/.test(lines[j]!))
+        (!isOwnTableLine(lines[j]!, anySpelling) && /^\s*\[/.test(lines[j]!))
       )
         break;
     }
@@ -399,7 +413,7 @@ function stripBlocks(content: string): string {
       if (kept.length > 0 && kept[kept.length - 1]!.trim() === "") kept.pop();
       continue;
     }
-    if (OWN_TABLE_RE.test(line)) {
+    if (isOwnTableLine(line, anySpelling)) {
       inOwn = true;
       continue;
     }
@@ -488,26 +502,52 @@ function tablePathOf(line: string): string[] | null {
   return parts;
 }
 
+/** The key of a `key = value` line, decoded — bare, basic- or
+ * literal-quoted — when the line is that assignment at all. Null otherwise
+ * (a comment, a table header, a dotted key herkos does not model). */
+function assignmentKeyOf(line: string): string | null {
+  const m = line.match(/^\s*(?:"([^"]*)"|'([^']*)'|([A-Za-z0-9_-]+))\s*=/);
+  if (!m) return null;
+  return m[1] ?? m[2] ?? m[3] ?? null;
+}
+
 /**
- * Every heading that resolves to herkos's table or a subtable of it, counted
- * by the table it DEFINES rather than the bytes it spells. This shared the
- * heading matcher with cleanup once, so a spelling cleanup cannot recognize —
- * `[permissions."herkos"]` — slipped past the guard too and wiring appended a
- * second copy of the same table. Such a spelling is still
- * never rewritten; wiring refuses and names it.
+ * Every definition that resolves to herkos's table or a subtable of it,
+ * counted by the table it DEFINES rather than the bytes it spells. This
+ * shared the heading matcher with cleanup once, so a spelling cleanup cannot
+ * recognize — `[permissions."herkos"]` — slipped past the guard too and
+ * wiring appended a second copy of the same table. An INLINE definition
+ * counts the same way: `herkos = { extends = ":workspace" }` under
+ * `[permissions]` defines permissions.herkos, and the appended
+ * `[permissions.herkos]` heading would define it a second time — a file the
+ * TOML parser rejects. Such a spelling is still never rewritten; wiring
+ * refuses and names it.
  */
 function duplicateOwnTables(content: string): string[] {
   const lines = content.split("\n");
   const structural = structuralLineMap(lines);
   const seen = new Map<string, number>();
   const spelling = new Map<string, string>();
+  const bump = (key: string, how: string): void => {
+    seen.set(key, (seen.get(key) ?? 0) + 1);
+    if (!spelling.has(key)) spelling.set(key, how);
+  };
+  let table: string[] = [];
   for (let i = 0; i < lines.length; i++) {
     if (!structural[i]) continue;
     const parts = tablePathOf(lines[i]!);
-    if (!parts || parts[0] !== "permissions" || parts[1] !== PROFILE) continue;
-    const key = JSON.stringify(parts);
-    seen.set(key, (seen.get(key) ?? 0) + 1);
-    if (!spelling.has(key)) spelling.set(key, lines[i]!.trim());
+    if (parts) {
+      table = parts;
+      if (parts[0] === "permissions" && parts[1] === PROFILE)
+        bump(JSON.stringify(parts), lines[i]!.trim());
+      continue;
+    }
+    // An assignment inside `[permissions]` whose key is the profile name
+    // DEFINES the profile inline — see the comment above.
+    if (table.length === 1 && table[0] === "permissions") {
+      if (assignmentKeyOf(lines[i]!) === PROFILE)
+        bump(JSON.stringify(["permissions", PROFILE]), lines[i]!.trim());
+    }
   }
   return [...seen].filter(([, n]) => n > 1).map(([k]) => spelling.get(k)!);
 }
@@ -552,26 +592,30 @@ function isMarkedRootLine(line: string): boolean {
  * line then survived uninstall while the profile table went with it — a
  * selector naming a profile that no longer exists, which Codex refuses to
  * load. Only the root-section spelling goes: the same key
- * deeper in the file belongs to a table and is somebody else's, and the same
- * text inside a triple-quoted string is the user's prose. The MARKED line goes
- * wherever it sits, string included: it is the complete managed assignment
- * (see isMarkedRootLine), the marker being herkos's own text — and the
- * string-blind wiring of earlier releases wrote exactly that line inside a
- * multiline string.
+ * deeper in the file belongs to a table and is somebody else's. The MARKED
+ * line goes wherever it sits AS STRUCTURE — but a marked line inside a
+ * triple-quoted string is KEPT: herkos cannot tell its own string-blind
+ * remnant from the user's copied example (the bytes are identical), and
+ * deleting the line deleted the user's prose. A remnant left as text is
+ * inert — Codex never read it, rootLineActive ignores it — and the next
+ * init writes a structural selector beside it.
  */
 function removeRootLine(content: string): string {
-  const lines = content.split("\n").filter((l) => !isMarkedRootLine(l));
+  const lines = content.split("\n");
   const structural = structuralLineMap(lines);
-  const end = lines.findIndex(
-    (l, i) => structural[i] && (/^\s*\[/.test(l) || l.startsWith(BEGIN)),
-  );
+  // The root section ends at the first real TABLE HEADER. An orphaned
+  // opening marker is a plain comment sitting in the root section, not a
+  // section end: a user's default_permissions may legally follow it before
+  // the first table, and stopping at the marker missed the key — init then
+  // wrote a second one and the file stopped parsing.
+  const end = lines.findIndex((l, i) => structural[i] && /^\s*\[/.test(l));
   return lines
     .filter(
       (l, i) =>
         !(
           structural[i] &&
-          (end === -1 || i < end) &&
-          selectorValueOf(l) === PROFILE
+          (isMarkedRootLine(l) ||
+            ((end === -1 || i < end) && selectorValueOf(l) === PROFILE))
         ),
     )
     .join("\n");
@@ -633,25 +677,36 @@ function userSetsSelector(content: string): boolean {
 }
 
 /**
- * The value of the FIRST `default_permissions` in the root section — marked,
- * bare (a comment-stripper's doing), quoted key or literal-string value (the
- * same key and value to TOML), or the user's own. Codex binds the key to
- * whichever table is current, so only a root-section occurrence selects a
- * profile; one deeper in the file is an ordinary key herkos does not touch.
- * Null when the root section sets none.
+ * Every `default_permissions` assignment in the ROOT section, in file order —
+ * marked, bare (a comment-stripper's doing), quoted key or literal-string
+ * value (the same key and value to TOML), or the user's own. Codex binds the
+ * key to whichever table is current, so only a root-section occurrence
+ * selects a profile; one deeper in the file is an ordinary key herkos does
+ * not touch. An orphaned opening marker is a comment, not a section end —
+ * a selector may legally follow it before the first table, and missing it
+ * made init write the key a second time.
  */
-function rootSelectorValue(content: string): string | null {
+function rootSelectorAssignments(content: string): string[] {
   const lines = content.split("\n");
   const structural = structuralLineMap(lines);
+  const out: string[] = [];
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i]!;
-    if (structural[i] && (/^\s*\[/.test(line) || line.startsWith(BEGIN)))
-      return null;
+    if (structural[i] && /^\s*\[/.test(line)) return out;
     if (!structural[i]) continue;
     const v = selectorValueOf(line);
-    if (v !== null) return v;
+    if (v !== null) out.push(v);
   }
-  return null;
+  return out;
+}
+
+/**
+ * The value of the FIRST `default_permissions` in the root section, null when
+ * the root section sets none. See rootSelectorAssignments for the scope
+ * rules; this is its head.
+ */
+function rootSelectorValue(content: string): string | null {
+  return rootSelectorAssignments(content)[0] ?? null;
 }
 
 /**
@@ -841,6 +896,17 @@ export const codexAdapter: HarnessAdapter = {
         `${p} would define ${dupes.join(", ")} more than once — the same table in a different spelling counts — which Codex refuses; nothing was written. Remove the extra herkos table(s) by hand, then re-run 'herkos init'`,
       );
     }
+    // The proposed document is checked, not assumed: a root section that
+    // would define default_permissions twice (a pre-table key the rewrite
+    // missed beside the one it wrote) is a file the TOML parser rejects —
+    // refuse loudly and leave the file as it was, the same contract as the
+    // repeated-table check above.
+    const selectors = rootSelectorAssignments(next);
+    if (selectors.length > 1) {
+      throw new WireRefusalError(
+        `${p} would define default_permissions more than once (${selectors.length} root-section assignment lines) — which Codex refuses; nothing was written. Remove the extra key(s) by hand, then re-run 'herkos init'`,
+      );
+    }
     fs.writeFileSync(p, next);
     changed.push(p);
 
@@ -909,14 +975,22 @@ export const codexAdapter: HarnessAdapter = {
     const p = configPath();
     if (fs.existsSync(p)) {
       const c = fs.readFileSync(p, "utf8");
+      const cl = c.split("\n");
+      const cstruct = structuralLineMap(cl);
+      // Uninstall identifies the owned profile and selector TOGETHER, in any
+      // decodable spelling: the table a rewriting tool re-quoted is still
+      // herkos's, and taking the bare selector while leaving the table
+      // orphaned a profile nothing selected. A marked line inside a string
+      // is prose and never counts (see removeRootLine).
       if (
         c.includes(BEGIN) ||
-        c
-          .split("\n")
-          .some((l) => OWN_TABLE_RE.test(l) || isMarkedRootLine(l)) ||
+        cl.some(
+          (l, i) =>
+            isOwnTableLine(l, true) || (cstruct[i] && isMarkedRootLine(l)),
+        ) ||
         rootSelectorValue(c) === PROFILE
       ) {
-        fs.writeFileSync(p, removeRootLine(stripBlocks(c)));
+        fs.writeFileSync(p, removeRootLine(stripBlocks(c, true)));
         changed.push(p);
       }
     }

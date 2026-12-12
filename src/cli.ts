@@ -245,8 +245,10 @@ function printCorpus(results: CorpusResult[]): void {
   ];
   for (const n of names) {
     const open = results
-      .filter((r) =>
-        r.harnesses.some((h) => h.name === n && h.verdict === "unguarded"),
+      .filter(
+        (r) =>
+          !r.case.documentedGap &&
+          r.harnesses.some((h) => h.name === n && h.verdict === "unguarded"),
       )
       .map((r) => r.case.id);
     if (open.length > 0) {
@@ -254,6 +256,19 @@ function printCorpus(results: CorpusResult[]): void {
         `  ${pc.yellow(`${n}: ${open.length} case(s) no wired layer holds on this machine:`)} ${open.join(", ")}\n`,
       );
     }
+  }
+  const gaps = results
+    .filter(
+      (r) =>
+        r.case.documentedGap &&
+        !r.skipped &&
+        r.harnesses.some((h) => h.verdict === "unguarded"),
+    )
+    .map((r) => r.case.id);
+  if (gaps.length > 0) {
+    process.stdout.write(
+      `  ${pc.yellow(`documented gap(s) — no layer listed anywhere holds these; pinned, not fixable by wiring:`)} ${gaps.join(", ")}\n`,
+    );
   }
 }
 

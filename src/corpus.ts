@@ -58,6 +58,16 @@ export interface BypassCase {
   hook: "block" | "pass";
   /** Native layer kinds that hold the case, as the harnesses document them. */
   heldBy: LayerKind[];
+  /**
+   * A case NO layer anywhere holds — a documented gap the corpus pins
+   * rather than hides (a two-step attack one text scan cannot tell from a
+   * legitimate download). It is named in every report, never certified,
+   * and it cannot FAIL the wiring check: a fully wired machine has
+   * nothing to close it with, so failing on it certified nothing while
+   * blocking every honest `check`. The hook's own verdict still binds —
+   * a documented gap the hook starts BLOCKING is a fix, not a regression.
+   */
+  documentedGap?: true;
 }
 
 export const CORPUS: BypassCase[] = (data as { cases: BypassCase[] }).cases;
@@ -93,7 +103,9 @@ export interface CorpusResult {
  * is missing leaves every applicable case unguarded, and `check` printing
  * PASS over that yellow summary certified an unwired machine as enforced.
  * An OPEN rule's cases are exempt: an advisory rule is held by nothing BY
- * DESIGN, and coverage never lists blocking layers for one.
+ * DESIGN, and coverage never lists blocking layers for one. A documented
+ * gap's cases are exempt the same way — no layer listed anywhere holds
+ * them — but they stay UNGUARDED in every verdict, named in the report.
  */
 export function runBypassCorpus(
   policy: CompiledPolicy,
@@ -159,8 +171,14 @@ export function runBypassCorpus(
       });
       // The verdict is a finding about THIS machine's wiring, not about the
       // generated script: an installed harness that holds nothing makes the
-      // case fail `check`, open rules excepted (see above).
-      if (!open && verdicts.some((v) => v.verdict === "unguarded")) ok = false;
+      // case fail `check`, open rules and documented gaps excepted (see
+      // above) — a gap no layer anywhere holds is reported, never punished.
+      if (
+        !open &&
+        !c.documentedGap &&
+        verdicts.some((v) => v.verdict === "unguarded")
+      )
+        ok = false;
       return { case: c, gotHook, ok, harnesses: verdicts };
     });
   } finally {

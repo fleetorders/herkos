@@ -58,7 +58,10 @@ export function pathSpellings(abs: string): string[] {
 }
 
 /** The words a command may invoke the hook through and still have the PATH
- * be the command: interpreters and the standard runner wrappers. A word
+ * be the command: interpreters and the standard runner wrappers, plus the
+ * shell's source-and-dot builtins (`source <abs>`, `. <abs>` execute the
+ * script in the current shell — missing from the set, `sh -c 'source <abs>'`
+ * read as a display and enforcement was never claimed). A word
  * outside this set that takes the path as an ARGUMENT (`cat`, `grep`, `ls`)
  * names or reads the script without running it. */
 const RUNNER_WORDS = new Set([
@@ -73,6 +76,8 @@ const RUNNER_WORDS = new Set([
   "nice",
   "stdbuf",
   "timeout",
+  "source",
+  ".",
 ]);
 
 /** The interpreters and `env`, by their basename: `/bin/sh`, `/usr/bin/env` —
@@ -234,17 +239,6 @@ export function commandRuns(command: string, abs: string): boolean {
         // An assignment word (`HOOK=/path/hook.sh echo`) names the path as
         // a VALUE; it never runs it.
         if (ASSIGNMENT.test(word)) return false;
-        // As a runner's ARGUMENT the old boundary rules stand for shell
-        // SOURCE (`sh -c '"$abs" --harness x'`), where our path plus a space
-        // plus more words is exactly an invocation. Any other argument is
-        // the script's FILENAME operand and needs the exact match: a word
-        // that merely starts at our path (`sh "<abs> copy"`) names a
-        // different file.
-        const claimsArg =
-          word === s ||
-          (word.startsWith(s) && !pathChar.test(word[s.length] ?? "")) ||
-          (word.endsWith(s) &&
-            !pathChar.test(word[word.length - s.length - 1] ?? ""));
         if (i === 0) {
           // Command position is stricter: the word IS the program being
           // executed, and a whitespace inside one dequoted word is a quoted
@@ -260,15 +254,29 @@ export function commandRuns(command: string, abs: string): boolean {
             (word.endsWith(s) && notBoundary(word[word.length - s.length - 1]))
           );
         }
-        if (!claimsArg) return false;
-        if (!isRunnerWord(words[0]!)) return false;
-        const source = words
-          .slice(1, i)
-          .some((_, j) => isSourceSwitch(words, j + 1));
-        if (!source && word !== s) return false;
-        return words
-          .slice(1, i)
-          .every((w, j) => isRunnerArgument(w) && !noExec(words, j + 1));
+        // Everything between the runner and this word must be benign — a
+        // flag, another runner, an env assignment — with no no-execute
+        // switch (`sh -n` parses; `sh -nc '<abs>'` parses the program and
+        // never runs it), for shell source and filename operand alike.
+        const between = words.slice(1, i);
+        if (
+          !between.every((w, j) => isRunnerArgument(w) && !noExec(words, j + 1))
+        )
+          return false;
+        // The word after a shell's take-source switch is a PROGRAM, not a
+        // filename: `cat <abs>` inside it displays the script and never
+        // runs it, and claiming such a wrapper made status certify
+        // protection that was never there and uninstall delete a
+        // registration that was never ours. The program is judged by the
+        // same rules, recursively — its own segments, its own command
+        // positions — so `<abs> --flag` inside it still claims, and
+        // `cat <abs>` inside it finally does not.
+        if (between.some((_, j) => isSourceSwitch(words, j + 1)))
+          return commandRuns(word, abs);
+        // Any other argument is the script's FILENAME operand and needs
+        // the exact match through a runner: a word that merely starts at
+        // our path (`sh "<abs> copy"`) names a different file.
+        return word === s && isRunnerWord(words[0]!);
       }),
     ),
   );
@@ -930,18 +938,27 @@ log_block() {
 # is re-grepped as a subject, and a tacked-on space broke every end-anchored
 # pattern (a 'done$' rule stopped matching "report done"), failing the
 # selftest of rules that block correctly at run time.
+# A per-token grep that ERRORS (exit >= 2) is not a verdict: the token is
+# neither excluded nor kept, and the helper says so with a nonzero exit —
+# every caller degrades loudly and turns the rule off for the call, instead
+# of keeping the token, re-grepping the subject, and blocking a legitimate
+# call with no notice (an exempt token whose grep failed read as kept).
 remaining_tokens() {
   oIFS=$IFS
   IFS=" $TAB"
   set -f
   out=""
+  err=0
   for tok in $1; do
-    printf '%s' "$tok" | grep -Eq -e "$2" 2>/dev/null && continue
+    printf '%s' "$tok" | grep -Eq -e "$2" 2>/dev/null
+    trc=$?
+    if [ "$trc" -eq 0 ]; then continue; fi
+    if [ "$trc" -ge 2 ]; then err=1; continue; fi
     if [ -n "$out" ]; then out="$out $tok"; else out="$tok"; fi
   done
   IFS=$oIFS
   printf '%s' "$out"
-  return 0
+  return "$err"
 }
 
 # enforce ID DESCRIPTION KIND SUBJECT REGEX EXCLUDE MESSAGE — grep the subject
@@ -977,6 +994,11 @@ enforce() {
       return 0
     fi
     rest=$(remaining_tokens "$4" "$6")
+    trc=$?
+    if [ "$trc" -ne 0 ]; then
+      degrade "rule $1 exclusion could not be applied to every token (grep error) — that rule is OFF for this call. Run 'herkos validate'."
+      return 0
+    fi
     printf '%s' "$rest" | grep -Eq -e "$5" 2>/dev/null
     rrc=$?
     if [ "$rrc" -ge 2 ]; then
@@ -1018,6 +1040,11 @@ notice() {
       return 0
     fi
     rest=$(remaining_tokens "$4" "$6")
+    trc=$?
+    if [ "$trc" -ne 0 ]; then
+      degrade "rule $1 exclusion could not be applied to every token (grep error) — no notice for this call. Run 'herkos validate'."
+      return 0
+    fi
     printf '%s' "$rest" | grep -Eq -e "$5" 2>/dev/null
     rrc=$?
     if [ "$rrc" -ge 2 ]; then
@@ -1139,6 +1166,12 @@ if [ "\${1:-}" = "--selftest" ]; then
         return 0
       fi
       st_subject=$(remaining_tokens "$3" "$4")
+      st_trc=$?
+      if [ "$st_trc" -ne 0 ]; then
+        printf 'herkos selftest FAIL: %s — the rule exclusion could not be applied to every token (grep error)\\n' "$1" >&2
+        SELFTEST_FAIL=1
+        return 0
+      fi
       printf '%s' "$st_subject" | grep -Eq -e "$5" 2>/dev/null
       st_rc=$?
       if [ "$st_rc" -ge 2 ]; then

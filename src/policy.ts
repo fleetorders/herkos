@@ -861,18 +861,26 @@ export function validatePolicy(policy: EffectivePolicy): ValidationResult {
       checkEntries(rid, "codexDeny", rule.codexDeny, errors);
       checkEntries(rid, "denyRead", rule.denyRead, errors);
     });
-    // An exclusion that swallows the rule's own fragment disables the rule for
-    // every subject that fragment matches — `notPaths: ["."]` would pass every
-    // other check and silently turn the rule off. The probes are tokens that
-    // CONTAIN the fragment in every representative position — bare, prefixed,
-    // suffixed, both — not two shapes that share one fabricated `x/` prefix:
+    // An exclusion that swallows the rule's own fragment in every probe shape
+    // MAY disable the rule for every subject that fragment matches —
+    // `notPaths: ["."]` would pass every other check and silently turn the
+    // rule off. MAY, not DOES: four sample tokens cannot prove it.
+    // `paths: ["reports/"]` with `notPaths: ["[^0-9]$"]` matches every probe
+    // (each ends in `/` or `q`) while `reports/123` — the file the rule
+    // exists to protect — stays held; refusing that policy rejected a
+    // working never-list on the strength of four filenames. Proving an
+    // exclusion disables the rule needs regex reasoning this validator does
+    // have, so the sample match is a WARNING: named, visible on every
+    // validate, and never a refusal. The probes are tokens that CONTAIN the
+    // fragment in every representative position — bare, prefixed, suffixed,
+    // both — not two shapes that share one fabricated `x/` prefix:
     // `paths: ["reports/"]` with `notPaths: ["^x/"]` legitimately permits
     // `x/reports/june.txt` while protecting `reports/june.txt`, and matching
     // both `x/`-prefixed probes read as disabling. Exclusions apply per token
     // at run time, and a narrow one may legitimately match the bare fragment
     // itself (`paths: ["secrets/"]` with `notPaths: ["/$"]` allows
     // `ls secrets/` while `cat secrets/prod/db.json` still blocks). The
-    // disabling signature is an exclusion that matches fragment-bearing
+    // suspicious signature is an exclusion that matches fragment-bearing
     // tokens in EVERY position; matching some is that exclusion being
     // narrower than the rule.
     if (errors.length === beforeMatchers) {
@@ -886,8 +894,8 @@ export function validatePolicy(policy: EffectivePolicy): ValidationResult {
           for (const frag of frags) {
             const shapes = [frag, `x/${frag}`, `${frag}q`, `x/${frag}q`];
             if (shapes.every((probe) => grepMatches(np, probe))) {
-              errors.push(
-                `rule ${rid}: notPaths entry ${JSON.stringify(np)} matches the rule's own path fragment ${JSON.stringify(frag)} in every fragment-bearing token probed — it would disable the rule for every subject that fragment matches`,
+              warnings.push(
+                `rule ${rid}: notPaths entry ${JSON.stringify(np)} matches the rule's own path fragment ${JSON.stringify(frag)} in every fragment-bearing token probed (${shapes.join(", ")}) — it may disable the rule for every subject that fragment matches; four samples cannot prove it, so check that some real protected path still matches`,
               );
             }
           }

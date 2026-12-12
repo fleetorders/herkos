@@ -184,6 +184,41 @@ describe("the candidate catalogue is generic and valid", () => {
     }
   });
 
+  it("is not covered by a fragment whose exclusion carves out the DISCOVERED path — the probe spelling is tested too", () => {
+    // The cargo candidate protects the fragment `.cargo/credentials` while
+    // probing `.cargo/credentials.toml` — the file whose existence makes it
+    // real. A rule holding the fragment but excluding `.toml` files passed
+    // the fragment test and hid the candidate, while the file on the machine
+    // matched the exclusion and sat open: coverage was certified by a
+    // shortened path the rule never held.
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "herkos-home-"));
+    try {
+      fs.mkdirSync(path.join(home, ".cargo"), { recursive: true });
+      fs.writeFileSync(path.join(home, ".cargo", "credentials.toml"), "token");
+      fs.writeFileSync(
+        policyFile,
+        JSON.stringify({
+          rules: [
+            {
+              id: "cargo-no-toml",
+              class: "credential-read",
+              description: "cargo credentials, .toml spellings allowed",
+              paths: [".cargo/credentials"],
+              notPaths: ["\\.toml$"],
+            },
+          ],
+        }),
+      );
+      const ids = discoverCandidates(loadEffectivePolicy(), home).map(
+        (d) => d.candidate.rule.id,
+      );
+      expect(ids).toContain("cargo-credentials");
+    } finally {
+      fs.rmSync(home, { recursive: true, force: true });
+      fs.rmSync(policyFile, { force: true });
+    }
+  });
+
   it("is not covered while ANY of its spellings is open — one protected path must not hide the candidate", () => {
     // A rule protecting `.databrickscfg` alone leaves the candidate's
     // `.databricks/token` spelling open; the file the machine actually has
