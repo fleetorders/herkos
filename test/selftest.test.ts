@@ -1,7 +1,8 @@
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { describe, it, expect, afterEach } from "vitest";
-import { fireHook, isolateConfig, writeHook } from "./helpers.js";
+import { call, fireHook, isolateConfig, writeHook } from "./helpers.js";
 
 const cfg = isolateConfig();
 
@@ -104,6 +105,66 @@ describe("--selftest asserts the baked rules against their policy examples", () 
     expect(r.exit).toBe(0);
   });
 
+  it("verifies a mixed exclusion example — a real target beside an excluded spelling still fires", () => {
+    // st_one used to apply the exclusion whole-subject: an example that
+    // merely CONTAINED an excluded spelling read as covered, so the selftest
+    // FAILED with "the rule exclusion covers it" on the very case enforce
+    // blocks at run time (selfcheck pins `cat ./app/.env ./app/.env.example`
+    // → exit 2). The baseline now carries that mixed example as a match, so
+    // the policy itself pins the token-removal semantics.
+    const compiled = compile(loadEffectivePolicy());
+    const dotenv = compiled.rules.find((r) => r.id === "dotenv-files")!;
+    expect(dotenv.match).toContain("cat app/.env app/.env.example");
+    const r = selftest(hookFrom(compiled));
+    expect(r.exit).toBe(0);
+    expect(r.stderr).not.toContain("the rule exclusion covers it");
+  });
+
+  it("splits an example's tokens without pathname expansion — the caller's directory cannot answer the grep", () => {
+    // The selftest branch runs before the runtime's own `set -f`, and the
+    // shared helper used to rely on the caller for noglob: an example like
+    // `cat secrets/*` expanded against the directory `herkos check` ran in,
+    // the exclusion then removed the expanded file name, and the selftest
+    // FAILED with "drifted" on a rule the runtime hook blocks correctly.
+    const compiled = compile(loadEffectivePolicy());
+    const tampered = {
+      ...compiled,
+      rules: compiled.rules.map((r) =>
+        r.id === "ssh-private-keys"
+          ? {
+              ...r,
+              pathRegex: "secrets/",
+              notPathRegex: "\\.example$",
+              match: ["cat secrets/*"],
+              notMatch: [],
+            }
+          : r,
+      ),
+    };
+    const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "herkos-glob-"));
+    fs.mkdirSync(path.join(cwd, "secrets"));
+    fs.writeFileSync(path.join(cwd, "secrets", "a.example"), "x");
+    const script = writeHook(generateHook({ ...tampered, logFile: "" }));
+    const r = fireHook(script, "", process.env, ["--selftest"], cwd);
+    expect(r.exit).toBe(0);
+    expect(r.stderr).not.toContain("drifted");
+    fs.rmSync(cwd, { recursive: true, force: true });
+  });
+
+  it("bakes ONE token-removal loop — enforce, notice and st_one share remaining_tokens", () => {
+    // Three copies of the exclusion's token loop is how st_one drifted to
+    // whole-subject semantics in the first place. The helper is the single
+    // owner now: the per-token loop exists exactly once, inside it, and each
+    // of the three callers routes through it.
+    const script = generateHook({
+      ...compile(loadEffectivePolicy()),
+      logFile: "",
+    });
+    expect(script).toContain("remaining_tokens() {");
+    expect(script.match(/for tok in \$1; do/g)).toHaveLength(1);
+    expect(script.match(/=\$\(remaining_tokens "/g)).toHaveLength(3);
+  });
+
   it("a rule without examples asserts nothing and still reports zero", () => {
     const compiled = compile(loadEffectivePolicy());
     const stripped = {
@@ -122,5 +183,44 @@ describe("--selftest asserts the baked rules against their policy examples", () 
     expect(row).toBeDefined();
     expect(row!.ok).toBe(true);
     expect(s.ok).toBe(true);
+  });
+});
+
+describe("an end-anchored pattern survives the exclusion's token walk", () => {
+  // remaining_tokens used to append one trailing space after every kept
+  // token; the result is re-grepped as a subject, so a `done$` rule stopped
+  // matching "report done" the moment the rule carried ANY exclusion — the
+  // selftest failed on a rule that blocks correctly at run time, and the
+  // runtime notice missed the same way.
+  const RULES = {
+    rules: [
+      {
+        id: "no-done",
+        class: "command-never",
+        description: "a command ending in done",
+        commandPatterns: ["done$"],
+        notPaths: ["\\.tmp$"],
+        match: ["report done"],
+      },
+    ],
+  };
+
+  it("--selftest passes and fires the match example", () => {
+    write(RULES);
+    const r = selftest(hookFrom(compile(loadEffectivePolicy())));
+    expect(r.exit).toBe(0);
+    expect(r.stderr).not.toContain("selftest FAIL");
+  });
+
+  it("the runtime notice fires for the end-anchored match too", () => {
+    write({ rules: [{ ...RULES.rules[0], disposition: "open" }] });
+    const r = fireHook(
+      writeHook(
+        generateHook({ ...compile(loadEffectivePolicy()), logFile: "" }),
+      ),
+      call("Bash", { command: "report done" }),
+    );
+    expect(r.exit).toBe(0);
+    expect(r.stderr).toContain("herkos NOTICE (rule no-done)");
   });
 });
