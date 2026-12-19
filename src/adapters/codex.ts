@@ -18,6 +18,7 @@ import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
 import { spawnSync } from "node:child_process";
+import { parse as parseToml } from "smol-toml";
 import { collectCodexDeny, loadEffectivePolicy, compile } from "../policy.js";
 import type { CompiledPolicy } from "../policy.js";
 import { WireRefusalError } from "./types.js";
@@ -37,6 +38,7 @@ import {
   generateHook,
   herkosDir,
   hookPath,
+  jsonParseProblem,
   readInstalledStamp,
   stampOf,
 } from "./claude-code.js";
@@ -62,9 +64,40 @@ function codexBin(): string {
   return process.env.HERKOS_CODEX_BIN ?? "codex";
 }
 
+/**
+ * The PROPOSED config.toml as a diagnosis that carries nothing from the file:
+ * the whole document is parsed before a byte of it is written, so any
+ * spelling of herkos's own keys the structural checks miss — a dotted
+ * `permissions.herkos.extends = …` in the root, an inline root
+ * `permissions = { herkos = { … } }` table — is refused as the duplicate
+ * Codex would refuse at load, instead of written and breaking every Codex
+ * session on the machine. smol-toml's own error message quotes the input
+ * back with a caret diagram; the file is the user's config, so only the
+ * line survives into herkos's refusal.
+ */
+function proposedTomlProblem(doc: string): string | null {
+  try {
+    parseToml(doc);
+    return null;
+  } catch (e) {
+    const line = (e as { line?: unknown }).line;
+    return typeof line === "number" && Number.isFinite(line)
+      ? `would not parse as TOML after the rewrite (parse error at line ${line}) — the file likely already defines permissions.${PROFILE} in a spelling herkos does not model, or holds TOML herkos cannot read`
+      : `would not parse as TOML after the rewrite — the file likely already defines permissions.${PROFILE} in a spelling herkos does not model, or holds TOML herkos cannot read`;
+  }
+}
+
 interface CodexOwned {
   /** herkos created the rules directory — remove it once it is empty. */
   createdRulesDir: boolean;
+  /**
+   * herkos wrote the managed block and root selector into config.toml on
+   * this machine. Uninstall's only proof that an UNMARKED
+   * `[permissions."herkos"]`-shaped table is hers (a rewriting tool may
+   * strip her markers and re-quote her table) — without it or the markers,
+   * such a table is the user's and stays.
+   */
+  wroteConfig?: boolean;
   /** Why Codex refused the generated prefix rules at the last `init`, if it did. */
   prefixRulesRejected?: string;
 }
@@ -76,6 +109,7 @@ function readCodexOwned(): CodexOwned {
     ) as Partial<CodexOwned>;
     return {
       createdRulesDir: o.createdRulesDir === true,
+      ...(o.wroteConfig === true ? { wroteConfig: true } : {}),
       ...(typeof o.prefixRulesRejected === "string"
         ? { prefixRulesRejected: o.prefixRulesRejected }
         : {}),
@@ -710,6 +744,52 @@ function rootSelectorValue(content: string): string | null {
 }
 
 /**
+ * The deny entries herkos's profile table carries AS STRUCTURE — the profile
+ * Codex actually loads — or null when no structural `[permissions.herkos]`
+ * (any decodable spelling) exists. A BEGIN marker read as plain text proved
+ * nothing: one quoted inside `developer_instructions` — an example config in
+ * the user's own prose — passed verification and drew OS-sandbox credit while
+ * the real profile (and its deny entries) was absent. Reading the tables back
+ * is what "the profile is installed" means; the entries are what the OS layer
+ * enforces, so they — not the marker, not the compiled policy's intent — are
+ * what verification and coverage judge by. Keys decode from any quoting the
+ * block's `"path" = "deny"` lines round-trip through; only `deny` values
+ * count (an entry flipped to `ask` or `allow` enforces nothing).
+ */
+function installedProfileDenies(content: string): Set<string> | null {
+  const lines = content.split("\n");
+  const structural = structuralLineMap(lines);
+  let table: string[] | null = null;
+  let sawProfile = false;
+  const denies = new Set<string>();
+  for (let i = 0; i < lines.length; i++) {
+    if (!structural[i]) continue;
+    const line = lines[i]!;
+    const parts = tablePathOf(line);
+    if (parts !== null) {
+      table = parts;
+      if (parts[0] === "permissions" && parts[1] === PROFILE) sawProfile = true;
+      continue;
+    }
+    if (
+      table !== null &&
+      table[0] === "permissions" &&
+      table[1] === PROFILE &&
+      table[2] === "filesystem" &&
+      (table.length === 3 ||
+        (table.length === 4 && table[3] === ":workspace_roots"))
+    ) {
+      const m = line.match(
+        /^\s*(?:"([^"]*)"|'([^']*)'|([A-Za-z0-9_.~-]+))\s*=\s*(?:"deny"|'deny')\s*(?:#.*)?$/,
+      );
+      const key = m?.[1] ?? m?.[2] ?? m?.[3];
+      if (key !== undefined) denies.add(key);
+    }
+  }
+  return sawProfile ? denies : null;
+}
+
+/**
  * Read Codex's hooks.json and refuse a shape herkos cannot merge into — the
  * same contract as the Claude Code adapter's settings gate. A string `hooks`
  * or a non-array `PreToolUse` would silently swallow the registration (or
@@ -726,8 +806,10 @@ function readHooksDocForWire(): {
   try {
     parsed = JSON.parse(fs.readFileSync(p, "utf8"));
   } catch (e) {
+    // jsonParseProblem, not the raw message: Node's parse errors quote the
+    // input back, and this file is the user's hooks.json (see the helper).
     throw new WireRefusalError(
-      `${p} is not valid JSON (${String((e as Error).message)}) — fix or remove it, then re-run 'herkos init'`,
+      `${p} is ${jsonParseProblem(e)} — fix or remove it, then re-run 'herkos init'`,
     );
   }
   if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
@@ -907,6 +989,15 @@ export const codexAdapter: HarnessAdapter = {
         `${p} would define default_permissions more than once (${selectors.length} root-section assignment lines) — which Codex refuses; nothing was written. Remove the extra key(s) by hand, then re-run 'herkos init'`,
       );
     }
+    // The parse gate: the class-killer behind the repeated duplicate-key
+    // findings. Every structural refusal above names a spelling herkos
+    // KNOWS; this catches any it does not, before the file is replaced.
+    const tomlProblem = proposedTomlProblem(next);
+    if (tomlProblem !== null) {
+      throw new WireRefusalError(
+        `${p} ${tomlProblem}; nothing was written. Remove or merge the conflicting definition by hand, then re-run 'herkos init'`,
+      );
+    }
     fs.writeFileSync(p, next);
     changed.push(p);
 
@@ -919,7 +1010,13 @@ export const codexAdapter: HarnessAdapter = {
     // 3. prefix-shaped command rules → execpolicy forbidden rules: live at
     //    startup, no trust step. Codex checks them before they are installed.
     const owned = readCodexOwned();
-    const nextOwned: CodexOwned = { createdRulesDir: owned.createdRulesDir };
+    // The config was written above (step 1) — record it: this bit is
+    // uninstall's proof of ownership over the unmarked spellings of her
+    // table and selector.
+    const nextOwned: CodexOwned = {
+      createdRulesDir: owned.createdRulesDir,
+      wroteConfig: true,
+    };
     const rulesText = codexRulesFile(policy);
     const prefixCount = policy.rules.reduce(
       (n, r) => n + r.commandPrefixes.length,
@@ -972,26 +1069,42 @@ export const codexAdapter: HarnessAdapter = {
 
   unwire(): WireResult {
     const changed: string[] = [];
+    let leftUnmarkedProfile = false;
     const p = configPath();
     if (fs.existsSync(p)) {
       const c = fs.readFileSync(p, "utf8");
       const cl = c.split("\n");
       const cstruct = structuralLineMap(cl);
-      // Uninstall identifies the owned profile and selector TOGETHER, in any
-      // decodable spelling: the table a rewriting tool re-quoted is still
-      // herkos's, and taking the bare selector while leaving the table
-      // orphaned a profile nothing selected. A marked line inside a string
-      // is prose and never counts (see removeRootLine).
-      if (
+      // Ownership BEFORE removal. Uninstall identifies the owned profile and
+      // selector TOGETHER, in any decodable spelling — the table a rewriting
+      // tool re-quoted is still herkos's, and taking the bare selector while
+      // leaving the table orphaned a profile nothing selected — but shape
+      // alone proves nothing: a `[permissions."herkos"]` the user wrote
+      // themselves SPELLS exactly like hers, `init` REFUSES that collision
+      // without writing a byte, and an uninstall that then deleted the table
+      // destroyed a profile herkos never installed. The evidence that makes
+      // the shape hers: her markers (a structural BEGIN, the marked root
+      // line), or the ownership record `wire` leaves behind — the record is
+      // what covers her table after a rewriting tool stripped its markers.
+      // A marked line inside a string is prose and never counts (see
+      // removeRootLine).
+      const marked =
         c.includes(BEGIN) ||
-        cl.some(
-          (l, i) =>
-            isOwnTableLine(l, true) || (cstruct[i] && isMarkedRootLine(l)),
-        ) ||
-        rootSelectorValue(c) === PROFILE
+        cl.some((l, i) => cstruct[i] && isMarkedRootLine(l));
+      const ownTable = cl.some((l, i) => cstruct[i] && isOwnTableLine(l, true));
+      const selectorOurs = rootSelectorValue(c) === PROFILE;
+      if (
+        marked ||
+        (readCodexOwned().wroteConfig === true && (ownTable || selectorOurs))
       ) {
         fs.writeFileSync(p, removeRootLine(stripBlocks(c, true)));
         changed.push(p);
+      } else if (ownTable || selectorOurs) {
+        // Degrade loudly, delete nothing: an unmarked herkos-shaped table or
+        // selector with no ownership behind it is the user's until they say
+        // otherwise (herkos may have installed it here before records were
+        // kept — remove it by hand if so).
+        leftUnmarkedProfile = true;
       }
     }
     const hp = hooksJsonPath();
@@ -1053,19 +1166,34 @@ export const codexAdapter: HarnessAdapter = {
         (changed.length ? "herkos Codex wiring removed" : "nothing to remove") +
         (hooksJsonUnreadable
           ? ` — WARNING: ${hp} could not be parsed, so herkos's PreToolUse registration may still be in it; fix or delete that file by hand and re-run 'herkos uninstall'`
+          : "") +
+        (leftUnmarkedProfile
+          ? ` — NOTE: ${p} holds a [permissions.${PROFILE}]-shaped table or '${PROFILE}' selector herkos has no ownership evidence for (no markers, no record of writing it); it was LEFT in place — remove it by hand only if it is hers`
           : ""),
     };
   },
 
   verify(): VerifyResult {
     const p = configPath();
-    if (!fs.existsSync(p) || !fs.readFileSync(p, "utf8").includes(BEGIN)) {
+    // The profile is judged as STRUCTURE, never by a marker read as text: a
+    // BEGIN quoted inside developer_instructions is the user's prose, and it
+    // passed this check while the real profile — and every deny entry — was
+    // absent (see installedProfileDenies).
+    if (!fs.existsSync(p)) {
       return {
         ok: false,
         detail: "credential-deny profile not present — run 'herkos init'",
       };
     }
     const cfg = fs.readFileSync(p, "utf8");
+    const installedDenies = installedProfileDenies(cfg);
+    if (installedDenies === null) {
+      return {
+        ok: false,
+        detail:
+          "credential-deny profile not present (no [permissions.herkos] table in config.toml herkos can read) — run 'herkos init'",
+      };
+    }
     if (!rootLineActive(cfg) && rootSelectorValue(cfg) !== PROFILE) {
       return {
         ok: false,
@@ -1073,11 +1201,42 @@ export const codexAdapter: HarnessAdapter = {
           "credential-deny profile present but NOT selected — default_permissions is missing from the root section, so the OS deny is inactive; run 'herkos init'",
       };
     }
+    const current = compile(loadEffectivePolicy());
+    // The entries the OS layer actually enforces are the ones the INSTALLED
+    // table carries; the compiled policy is only what SHOULD be there. A
+    // profile installed before the policy grew (or hand-thinned) is stale,
+    // exactly like the Claude adapter's missing-deny check.
+    const expectedDenies = collectCodexDeny(loadEffectivePolicy());
+    const wanted = [...expectedDenies.paths, ...expectedDenies.globs];
+    const missingDenies = wanted.filter((d) => !installedDenies.has(d));
+    if (missingDenies.length > 0) {
+      return {
+        ok: false,
+        state: "stale",
+        detail: `${missingDenies.length} of ${wanted.length} deny entr${missingDenies.length === 1 ? "y" : "ies"} missing from the installed profile in ${p}: ${missingDenies.join(", ")} — run 'herkos init'`,
+      };
+    }
+    // The hook script is a second copy of the never-list the profile cannot
+    // speak for: present but older than the current policy, it enforces the
+    // OLD list while `check` proves the fresh one — the same currency the
+    // Claude adapter's stamp check demands.
+    if (fs.existsSync(hookPath())) {
+      const installedHookStamp = readInstalledStamp(hookPath());
+      if (
+        installedHookStamp === null ||
+        installedHookStamp !== stampOf(current)
+      ) {
+        return {
+          ok: false,
+          state: "stale",
+          detail: `the hook script at ${hookPath()} enforces an OLDER policy than the current one — run 'herkos init' to recompile`,
+        };
+      }
+    }
     const hookWired =
       fs.existsSync(hooksJsonPath()) &&
       hookWiredInHooksJson(fs.readFileSync(hooksJsonPath(), "utf8"));
     // Prefix rules: live, refused by Codex at the last init, or missing/stale.
-    const current = compile(loadEffectivePolicy());
     let prefixDetail = "";
     if (current.rules.some((r) => r.commandPrefixes.length > 0)) {
       const owned = readCodexOwned();
@@ -1133,11 +1292,26 @@ export const codexAdapter: HarnessAdapter = {
     const cfg = fs.existsSync(configPath())
       ? fs.readFileSync(configPath(), "utf8")
       : "";
+    // Structure, not markers: a BEGIN inside a multiline string is prose, and
+    // crediting the OS-deny layer off it reported protection no installed
+    // table provided. The per-rule credit below further requires the rule's
+    // OWN deny entries to sit in the installed table — a selected profile
+    // with empty or thinned entries enforces nothing for that rule.
+    const installedDenies = installedProfileDenies(cfg);
     const profileLive =
-      cfg.includes(BEGIN) &&
+      installedDenies !== null &&
       (rootLineActive(cfg) || rootSelectorValue(cfg) === PROFILE);
+    // The hook layer is credited only when the INSTALLED script carries the
+    // CURRENT policy's stamp — the corpus runs a freshly generated script,
+    // and crediting a stale one certified enforcement it no longer has.
+    const installedHookStamp = fs.existsSync(hookPath())
+      ? readInstalledStamp(hookPath())
+      : null;
+    const hookCurrent =
+      installedHookStamp !== null && installedHookStamp === stampOf(policy);
+    const hookStale = installedHookStamp !== null && !hookCurrent;
     const hookLive =
-      fs.existsSync(hookPath()) &&
+      hookCurrent &&
       fs.existsSync(hooksJsonPath()) &&
       hookWiredInHooksJson(fs.readFileSync(hooksJsonPath(), "utf8"));
     const prefixLive =
@@ -1151,14 +1325,27 @@ export const codexAdapter: HarnessAdapter = {
           rule: r.id,
           layers: hookLive
             ? ["hook notice (advisory, after '/hooks' trust)"]
-            : [],
+            : hookStale
+              ? [
+                  "hook present but STALE — older policy installed; run 'herkos init' (advisory layer not credited)",
+                ]
+              : [],
           kinds: [],
         };
       }
       const source = effective.rules.find((x) => x.id === r.id);
-      if (profileLive && (source?.codexDeny ?? []).length > 0) {
-        layers.push("permission profile (OS deny)");
-        kinds.push("os-sandbox");
+      const ruleDenies = source?.codexDeny ?? [];
+      if (ruleDenies.length > 0 && profileLive) {
+        if (ruleDenies.every((d) => installedDenies!.has(d))) {
+          layers.push("permission profile (OS deny)");
+          kinds.push("os-sandbox");
+        } else {
+          // Said, never credited: the installed table is missing entries
+          // this rule's OS deny rests on.
+          layers.push(
+            "permission profile present but INCOMPLETE — deny entries missing from the installed table; run 'herkos init'",
+          );
+        }
       }
       if (prefixLive && r.commandPrefixes.length > 0) {
         layers.push("execpolicy forbidden rules (no trust step)");
@@ -1167,6 +1354,13 @@ export const codexAdapter: HarnessAdapter = {
       if (hookLive && (r.pathRegex !== "" || r.commandRegexes.length > 0)) {
         layers.push("hook on shell commands (after '/hooks' trust)");
         kinds.push("hook");
+      } else if (
+        hookStale &&
+        (r.pathRegex !== "" || r.commandRegexes.length > 0)
+      ) {
+        layers.push(
+          "hook present but STALE — older policy installed; run 'herkos init'",
+        );
       }
       return { rule: r.id, layers, kinds };
     });

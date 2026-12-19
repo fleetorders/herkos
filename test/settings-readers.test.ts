@@ -90,6 +90,21 @@ describe("a corrupt harness settings file is a diagnosis, not a crash", () => {
       '{"hooks":{"PreToolUse":[{"matcher":"*","hooks":[null]}]}}',
       /an entry whose 'hooks' is not a list of objects/,
     ],
+    // The permissions/sandbox shapes at the same strictness, through the ONE
+    // shared reader wire refuses by (mergeShapeProblem): read as "ok", a
+    // malformed permissions.deny made uninstall sail past it, delete the
+    // ownership record, and leave every installed deny entry in the file —
+    // success reported over a hole the re-run could no longer fix.
+    [
+      "a permissions.deny that is an object, not a list",
+      '{"permissions":{"deny":{"~/opt/x":"y"}}}',
+      /'permissions\.deny' as an object/,
+    ],
+    [
+      "a sandbox.credentials.files that is an object, not a list",
+      '{"sandbox":{"credentials":{"files":{"~/opt/x":"deny"}}}}',
+      /'sandbox\.credentials\.files' as an object/,
+    ],
   ];
 
   // verify() needs the hook file to exist before it reads the settings, or it
@@ -143,6 +158,20 @@ describe("a corrupt harness settings file is a diagnosis, not a crash", () => {
     const r = claudeCodeAdapter.unwire();
     expect(r.changed).toEqual([]);
     expect(r.detail).toMatch(/nothing of herkos found on disk/);
+  });
+
+  it("a parse error never quotes the settings file's contents back", () => {
+    // Node's JSON.parse errors echo the input ("Unexpected token ':',
+    // \"…\" is not valid JSON"), and this reason reaches `status` stdout —
+    // the settings file is the user's, and its values (a dummy environment
+    // token here) never belong in that output. Position or nothing.
+    plantHook();
+    fs.writeFileSync(settingsFile(), '{"HERKOS-LEAK-PROBE-7f31"::1}');
+    const v = claudeCodeAdapter.verify();
+    expect(v.ok).toBe(false);
+    expect(v.state).toBe("broken");
+    expect(v.detail).toMatch(/not valid JSON/);
+    expect(v.detail).not.toContain("HERKOS-LEAK-PROBE-7f31");
   });
 
   it("the repair-and-re-run unwire promises over broken settings actually finishes", () => {

@@ -300,11 +300,16 @@ function checkCmd(): void {
       process.stdout.write(
         `  ${v.ok ? pc.green("ok  ") : pc.yellow("warn")} ${a.name} wiring: ${v.detail}\n`,
       );
-      // Wiring that CANNOT BE READ is not wiring that verified: printing
-      // PASS under a "could not verify" warn is the silent guarantee this
-      // tool refuses to give. "unwired"/"stale" stay warnings — the corpus
-      // below already fails on enforcement that is not there.
-      if (v.state === "broken") s.ok = false;
+      // Wiring that CANNOT BE READ is not wiring that verified, and wiring
+      // that enforces an OLDER POLICY is not wiring that enforces this one:
+      // printing PASS under either is the silent guarantee this tool refuses
+      // to give. (The corpus once covered staleness by failing on missing
+      // enforcement — but it runs a FRESHLY generated script, so a stale
+      // INSTALLED hook was credited for blocks it no longer makes; the
+      // coverage layer now withholds the hook credit, and the stale state
+      // fails here too.) "unwired" stays a warning — an absent harness
+      // enforces nothing to be wrong ABOUT, and the corpus says so.
+      if (v.state === "broken" || v.state === "stale") s.ok = false;
       if (a.coverage) {
         views.push({
           name: a.name,

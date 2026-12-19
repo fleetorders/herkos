@@ -272,7 +272,14 @@ export function commandRuns(command: string, abs: string): boolean {
         // positions — so `<abs> --flag` inside it still claims, and
         // `cat <abs>` inside it finally does not.
         if (between.some((_, j) => isSourceSwitch(words, j + 1)))
-          return commandRuns(word, abs);
+          // The source switch only makes the word a PROGRAM when an outer
+          // command actually invokes that shell: `echo sh -c "<abs>"` displays
+          // a command line without running any of it, and recursing on the
+          // word alone claimed the display — status certified protection
+          // that was never there, and uninstall deleted a registration that
+          // was never ours. The runner check the filename branch always
+          // demanded, applied here too.
+          return isRunnerWord(words[0]!) && commandRuns(word, abs);
         // Any other argument is the script's FILENAME operand and needs
         // the exact match through a runner: a word that merely starts at
         // our path (`sh "<abs> copy"`) names a different file.
@@ -496,6 +503,64 @@ function describeValue(v: unknown): string {
 }
 
 /**
+ * A JSON.parse failure as a diagnosis that carries NOTHING from the file it
+ * failed on. Node's parse errors quote the input back (``Unexpected token
+ * ':', "{"a"::1}" is not valid JSON``) — and the files herkos parses here are
+ * the user's own settings, whose contents never belong in `status` stdout or
+ * an init refusal. Position when the message carries one, nothing else.
+ */
+export function jsonParseProblem(e: unknown): string {
+  const m = String((e as Error).message).match(/position (\d+)/i);
+  return m
+    ? `not valid JSON (parse error at character ${m[1]})`
+    : "not valid JSON";
+}
+
+/**
+ * The nested shapes wire() dereferences AFTER the top-level object check —
+ * `permissions.deny` an array, `sandbox.credentials` an object with `files`
+ * an array — as one reader both settings paths share. `wire` refuses by it
+ * before anything is written; `verify`/`unwire` report it as a broken
+ * diagnosis. Unsharing it once left the read path blind to a malformed
+ * `permissions.deny`: uninstall sailed past it, deleted the ownership
+ * record, and the repaired re-run it promises had nothing left to remove —
+ * every installed deny entry stayed in the file for good.
+ */
+function mergeShapeProblem(settings: Record<string, unknown>): string | null {
+  const perms = settings["permissions"];
+  if (perms !== undefined) {
+    if (typeof perms !== "object" || perms === null || Array.isArray(perms)) {
+      return `'permissions' as ${describeValue(perms)}, not an object`;
+    }
+    const deny: unknown = (perms as Record<string, unknown>)["deny"];
+    if (deny !== undefined && !Array.isArray(deny)) {
+      return `'permissions.deny' as ${describeValue(deny)}, not a list`;
+    }
+  }
+  const sandbox = settings["sandbox"];
+  if (sandbox !== undefined) {
+    if (
+      typeof sandbox !== "object" ||
+      sandbox === null ||
+      Array.isArray(sandbox)
+    ) {
+      return `'sandbox' as ${describeValue(sandbox)}, not an object`;
+    }
+    const cred: unknown = (sandbox as Record<string, unknown>)["credentials"];
+    if (cred !== undefined) {
+      if (typeof cred !== "object" || cred === null || Array.isArray(cred)) {
+        return `'sandbox.credentials' as ${describeValue(cred)}, not an object`;
+      }
+      const files: unknown = (cred as Record<string, unknown>)["files"];
+      if (files !== undefined && !Array.isArray(files)) {
+        return `'sandbox.credentials.files' as ${describeValue(files)}, not a list`;
+      }
+    }
+  }
+  return null;
+}
+
+/**
  * Read the harness settings and refuse anything herkos cannot merge into
  * safely: a file that is not valid JSON, a top level that is not an object, a
  * `hooks`/`permissions`/`sandbox` that is not an object, or a nested shape
@@ -515,8 +580,10 @@ function readSettingsForWire(sp: string): {
   try {
     parsed = JSON.parse(fs.readFileSync(sp, "utf8"));
   } catch (e) {
+    // jsonParseProblem, not the raw message: Node's parse errors quote the
+    // input back, and this file is the user's settings (see the helper).
     throw new WireRefusalError(
-      `${sp} is not valid JSON (${String((e as Error).message)}) — fix or remove it, then re-run 'herkos init'`,
+      `${sp} is ${jsonParseProblem(e)} — fix or remove it, then re-run 'herkos init'`,
     );
   }
   if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
@@ -573,28 +640,11 @@ function readSettingsForWire(sp: string): {
       }
     }
   }
-  const perms = settings["permissions"] as Record<string, unknown> | undefined;
-  if (perms && perms["deny"] !== undefined && !Array.isArray(perms["deny"])) {
+  const shape = mergeShapeProblem(settings);
+  if (shape !== null) {
     throw new WireRefusalError(
-      `your settings.json has 'permissions.deny' as ${describeValue(perms["deny"])} — herkos cannot merge into that; fix or remove it, then re-run 'herkos init'`,
+      `your settings.json has ${shape} — herkos cannot merge into that; fix or remove it, then re-run 'herkos init'`,
     );
-  }
-  const sandbox = settings["sandbox"] as Record<string, unknown> | undefined;
-  if (sandbox) {
-    const cred: unknown = sandbox["credentials"];
-    if (cred !== undefined) {
-      if (typeof cred !== "object" || cred === null || Array.isArray(cred)) {
-        throw new WireRefusalError(
-          `your settings.json has 'sandbox.credentials' as ${describeValue(cred)} — herkos cannot merge into that; fix or remove it, then re-run 'herkos init'`,
-        );
-      }
-      const files: unknown = (cred as Record<string, unknown>)["files"];
-      if (files !== undefined && !Array.isArray(files)) {
-        throw new WireRefusalError(
-          `your settings.json has 'sandbox.credentials.files' as ${describeValue(files)} — herkos cannot merge into that; fix or remove it, then re-run 'herkos init'`,
-        );
-      }
-    }
   }
   return { settings, existed: true };
 }
@@ -609,7 +659,9 @@ function readSettingsForWire(sp: string): {
  * ("filter is not a function") and uninstall ("entries is not iterable").
  * The entries INSIDE the list get the same gate `wire` refuses by ("a null
  * entry", "an entry whose hooks is not a list of objects") — `verify` reads
- * `entry.hooks` on each of them. Valid JSON of the wrong shape is just as
+ * `entry.hooks` on each of them — and so do `permissions.deny` and the
+ * `sandbox.credentials` shapes, through the one shared reader (see
+ * mergeShapeProblem). Valid JSON of the wrong shape is just as
  * unreadable to herkos.
  */
 function readSettingsForRead(
@@ -623,7 +675,10 @@ function readSettingsForRead(
   try {
     parsed = JSON.parse(fs.readFileSync(sp, "utf8"));
   } catch (e) {
-    return { kind: "broken", reason: String((e as Error).message) };
+    // Position only, never the message: Node's parse errors quote the input
+    // back, this file is the user's settings, and this reason reaches
+    // `status` stdout (see jsonParseProblem).
+    return { kind: "broken", reason: jsonParseProblem(e) };
   }
   if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
     return {
@@ -677,6 +732,15 @@ function readSettingsForRead(
         }
       }
     }
+  }
+  // The permissions/sandbox shapes at the same strictness `wire` refuses by
+  // (one shared reader — see mergeShapeProblem): a `permissions.deny` that is
+  // not a list is exactly as unreadable here, and treating it as "ok" made
+  // uninstall delete the ownership record while the entries it lists stayed
+  // in the file — success reported over a hole.
+  const shape = mergeShapeProblem(settings);
+  if (shape !== null) {
+    return { kind: "broken", reason: `settings has ${shape}` };
   }
   return { kind: "ok", settings };
 }
@@ -796,7 +860,13 @@ export function generateHook(policy: CompiledPolicy): string {
   // the rule's exclusion applied by the same remaining_tokens helper enforce
   // and notice use, so the proof cannot drift from the thing it proves. A
   // generator or compiler change that drifts a baked pattern from its
-  // examples fails the wiring's own proof, not silently at run time.
+  // examples fails the wiring's own proof, not silently at run time. Each
+  // pattern travels as its OWN argument: the rule fires at run time when any
+  // ONE pattern fires alone, and the joined alternation this once re-tested
+  // let pattern A's match open the exclusion gate for pattern B's re-test —
+  // with patterns 'draft' and '^report done$', exclusion 'draft', example
+  // 'report draft done', the selftest passed while the runtime hook allowed
+  // the call. See st_one.
   const selftestChecks: string[] = [];
   let exampleCount = 0;
   for (const rule of policy.rules) {
@@ -805,7 +875,6 @@ export function generateHook(policy: CompiledPolicy): string {
       ...rule.commandRegexes,
     ];
     if (patterns.length === 0) continue; // nothing baked to drift
-    const alternation = patterns.join("|");
     for (const [kind, want, examples] of [
       ["match", "1", rule.match],
       ["notMatch", "0", rule.notMatch],
@@ -816,7 +885,7 @@ export function generateHook(policy: CompiledPolicy): string {
       (examples ?? []).forEach((ex, i) => {
         exampleCount++;
         selftestChecks.push(
-          `  st_one ${shQuote(`rule ${rule.id} ${kind} example ${i + 1}`)} ${want} ${shQuote(ex)} ${shQuote(rule.notPathRegex)} ${shQuote(alternation)}`,
+          `  st_one ${shQuote(`rule ${rule.id} ${kind} example ${i + 1}`)} ${want} ${shQuote(ex)} ${shQuote(rule.notPathRegex)} ${patterns.map(shQuote).join(" ")}`,
         );
       });
     }
@@ -1139,49 +1208,65 @@ if [ "\${1:-}" = "--selftest" ]; then
   # HERE with the example named, not silently at run time.
   SELFTEST_FAIL=0
   st_one() {
-    # $1 label, $2 want (1 = must fire, 0 = must not), $3 example, $4 exclude, $5 patterns
+    # $1 label, $2 want (1 = the rule must FIRE on this example, 0 = must not),
+    # $3 example, $4 exclude, $5.. the rule's patterns, ONE PER ARGUMENT.
+    # Each pattern is judged exactly as enforce judges it — the primary
+    # pattern tested first, the exclusion applied only once it has matched,
+    # the SAME pattern re-tested alone against what remains — and the rule
+    # fires when ANY pattern fires. A joined alternation re-tested as one
+    # once stood here: with patterns 'draft' and '^report done$', exclusion
+    # 'draft' and example 'report draft done', 'draft' matched, the exclusion
+    # left 'report done', and the ALTERNATION's other arm matched the
+    # remainder — the selftest passed while the runtime hook (each pattern
+    # alone) allowed the call. Per-pattern is the runtime's shape.
     # A pattern grep cannot evaluate fails the selftest outright: at run time
     # enforce turns that rule OFF, so no example of it can be said to hold.
     # The exclusion is applied by the same remaining_tokens helper enforce
-    # and notice use — token removal, never whole-subject: an example naming
-    # a real target beside an excluded spelling still fires, exactly as at
-    # run time (a whole-subject test here once FAILED the mixed case enforce
+    # and notice use — token removal, never whole-subject: an example naming a
+    # real target beside an excluded spelling still fires, exactly as at run
+    # time (a whole-subject test here once FAILED the mixed case enforce
     # blocks correctly — the selftest drifting from the thing it proves).
-    # The primary pattern is tested FIRST, as enforce does: the exclusion is
-    # evaluated only once it has matched, so an example the pattern never
-    # fires on has no verdict for a broken exclusion to flip.
-    printf '%s' "$3" | grep -Eq -e "$5" 2>/dev/null
-    st_rc=$?
-    if [ "$st_rc" -ge 2 ]; then
-      printf 'herkos selftest FAIL: %s — the baked patterns cannot be evaluated (grep exit %s)\\n' "$1" "$st_rc" >&2
-      SELFTEST_FAIL=1
-      return 0
-    fi
-    if [ "$st_rc" -eq 0 ] && [ -n "$4" ]; then
-      printf '%s' "$3" | grep -Eq -e "$4" 2>/dev/null
-      st_xrc=$?
-      if [ "$st_xrc" -ge 2 ]; then
-        printf 'herkos selftest FAIL: %s — the rule exclusion cannot be evaluated (grep exit %s)\\n' "$1" "$st_xrc" >&2
-        SELFTEST_FAIL=1
-        return 0
-      fi
-      st_subject=$(remaining_tokens "$3" "$4")
-      st_trc=$?
-      if [ "$st_trc" -ne 0 ]; then
-        printf 'herkos selftest FAIL: %s — the rule exclusion could not be applied to every token (grep error)\\n' "$1" >&2
-        SELFTEST_FAIL=1
-        return 0
-      fi
-      printf '%s' "$st_subject" | grep -Eq -e "$5" 2>/dev/null
+    st_label=$1
+    st_want=$2
+    st_ex=$3
+    st_excl=$4
+    st_fired=0
+    shift 4
+    for st_pat in "$@"; do
+      printf '%s' "$st_ex" | grep -Eq -e "$st_pat" 2>/dev/null
       st_rc=$?
       if [ "$st_rc" -ge 2 ]; then
-        printf 'herkos selftest FAIL: %s — the baked patterns cannot be evaluated (grep exit %s)\\n' "$1" "$st_rc" >&2
+        printf 'herkos selftest FAIL: %s — the baked patterns cannot be evaluated (grep exit %s)\\n' "$st_label" "$st_rc" >&2
         SELFTEST_FAIL=1
         return 0
       fi
-    fi
-    if { [ "$2" = "1" ] && [ "$st_rc" -ne 0 ]; } || { [ "$2" = "0" ] && [ "$st_rc" -eq 0 ]; }; then
-      printf 'herkos selftest FAIL: %s — the baked patterns no longer behave as the example says\\n' "$1" >&2
+      if [ "$st_rc" -eq 0 ] && [ -n "$st_excl" ]; then
+        printf '%s' "$st_ex" | grep -Eq -e "$st_excl" 2>/dev/null
+        st_xrc=$?
+        if [ "$st_xrc" -ge 2 ]; then
+          printf 'herkos selftest FAIL: %s — the rule exclusion cannot be evaluated (grep exit %s)\\n' "$st_label" "$st_xrc" >&2
+          SELFTEST_FAIL=1
+          return 0
+        fi
+        st_subject=$(remaining_tokens "$st_ex" "$st_excl")
+        st_trc=$?
+        if [ "$st_trc" -ne 0 ]; then
+          printf 'herkos selftest FAIL: %s — the rule exclusion could not be applied to every token (grep error)\\n' "$st_label" >&2
+          SELFTEST_FAIL=1
+          return 0
+        fi
+        printf '%s' "$st_subject" | grep -Eq -e "$st_pat" 2>/dev/null
+        st_rc=$?
+        if [ "$st_rc" -ge 2 ]; then
+          printf 'herkos selftest FAIL: %s — the baked patterns cannot be evaluated (grep exit %s)\\n' "$st_label" "$st_rc" >&2
+          SELFTEST_FAIL=1
+          return 0
+        fi
+      fi
+      if [ "$st_rc" -eq 0 ]; then st_fired=1; fi
+    done
+    if { [ "$st_want" = "1" ] && [ "$st_fired" != "1" ]; } || { [ "$st_want" = "0" ] && [ "$st_fired" = "1" ]; }; then
+      printf 'herkos selftest FAIL: %s — the baked patterns no longer behave as the example says\\n' "$st_label" >&2
       SELFTEST_FAIL=1
     fi
     return 0
@@ -1770,7 +1855,20 @@ export const claudeCodeAdapter: HarnessAdapter = {
     } catch {
       // No readable settings: nothing is wired.
     }
-    const hookLive = hookRegistered && fs.existsSync(hookPath());
+    // PRESENT is not CURRENT, and the corpus below credits "the hook" while
+    // running a FRESHLY generated script: a hook left stale by a policy edit
+    // (a rule re-enabled without re-running 'herkos init') was credited for
+    // enforcement the installed script does not have, and check printed PASS
+    // over the older never-list. The hook layer is credited only when the
+    // installed script carries the CURRENT policy's stamp — the same
+    // currency verify() demands.
+    const installedStamp = readInstalledStamp();
+    const hookPresent = hookRegistered && fs.existsSync(hookPath());
+    const hookLive =
+      hookPresent &&
+      installedStamp !== null &&
+      installedStamp === stampOf(policy);
+    const staleLayer = hookPresent && !hookLive;
     return policy.rules.map((r) => {
       const layers: string[] = [];
       const kinds: LayerKind[] = [];
@@ -1779,7 +1877,13 @@ export const claudeCodeAdapter: HarnessAdapter = {
         // not a wall. Report it as such and never among the blocking layers.
         return {
           rule: r.id,
-          layers: hookLive ? ["hook notice (advisory, does not block)"] : [],
+          layers: hookLive
+            ? ["hook notice (advisory, does not block)"]
+            : staleLayer
+              ? [
+                  "hook registered but STALE — the installed script enforces an older policy; run 'herkos init' (advisory layer not credited)",
+                ]
+              : [],
           kinds: [],
         };
       }
@@ -1803,6 +1907,15 @@ export const claudeCodeAdapter: HarnessAdapter = {
       if (hookLive && (r.pathRegex !== "" || r.commandRegexes.length > 0)) {
         layers.push("hook on every tool");
         kinds.push("hook");
+      } else if (
+        staleLayer &&
+        (r.pathRegex !== "" || r.commandRegexes.length > 0)
+      ) {
+        // Said, never credited: the case this rule cares about is held by
+        // the installed hook only if that hook still enforces THIS policy.
+        layers.push(
+          "hook registered but STALE — the installed script enforces an older policy; run 'herkos init'",
+        );
       }
       return { rule: r.id, layers, kinds };
     });

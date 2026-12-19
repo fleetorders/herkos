@@ -120,6 +120,58 @@ describe("--selftest asserts the baked rules against their policy examples", () 
     expect(r.stderr).not.toContain("the rule exclusion covers it");
   });
 
+  it("judges each pattern ALONE, as the runtime hook does — a match example only a JOINED alternation satisfied fails", () => {
+    // Patterns 'draft' and '^report done$', exclusion 'draft', example
+    // 'report draft done': the alternation once re-tested as ONE pattern
+    // matched ('draft' matched, the exclusion left 'report done', the OTHER
+    // arm matched the remainder) while at run time each pattern alone
+    // allows the call — the selftest certified behaviour the hook does not
+    // have. Per-pattern is the runtime's shape, so the drift fails HERE now.
+    write({
+      rules: [
+        {
+          id: "report-done",
+          class: "fetched-exec",
+          description: "drift probe",
+          commandPatterns: ["draft", "^report done$"],
+          notPaths: ["draft"],
+          match: ["report draft done"],
+          notMatch: ["draft notes"],
+        },
+      ],
+    });
+    const compiled = compile(loadEffectivePolicy());
+    const r = selftest(hookFrom(compiled));
+    expect(r.exit).toBe(1);
+    expect(r.stderr).toContain("rule report-done match example 1");
+    // The runtime genuinely allows the call the example claims is blocked —
+    // the selftest must disagree with the claim, not with the hook.
+    expect(
+      fireHook(
+        hookFrom(compiled),
+        call("Bash", { command: "report draft done" }),
+      ).exit,
+    ).toBe(0);
+  });
+
+  it("still passes when each example agrees with the patterns one at a time", () => {
+    write({
+      rules: [
+        {
+          id: "report-done",
+          class: "fetched-exec",
+          description: "drift probe",
+          commandPatterns: ["draft", "^report done$"],
+          notPaths: ["draft"],
+          match: ["report done"],
+          notMatch: ["draft notes"],
+        },
+      ],
+    });
+    const r = selftest(hookFrom(compile(loadEffectivePolicy())));
+    expect(r.exit).toBe(0);
+  });
+
   it("splits an example's tokens without pathname expansion — the caller's directory cannot answer the grep", () => {
     // The selftest branch runs before the runtime's own `set -f`, and the
     // shared helper used to rely on the caller for noglob: an example like

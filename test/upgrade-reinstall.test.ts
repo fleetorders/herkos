@@ -186,6 +186,10 @@ describe("re-running init over an earlier install", () => {
   });
 
   it("Codex: uninstall takes the bare selector too, not just the marked one", () => {
+    // herkos INSTALLED first — that is what makes the unmarked spellings
+    // hers to take (the ownership record wire leaves behind; a shape alone
+    // proved nothing and once deleted a table the user wrote themselves).
+    codexAdapter.wire(compile(loadEffectivePolicy()));
     const cfg = path.join(process.env.CODEX_HOME!, "config.toml");
     fs.writeFileSync(cfg, STRIPPED);
     codexAdapter.unwire();
@@ -481,6 +485,15 @@ describe("re-running init over an earlier install", () => {
     // A command that NAMES the path without running it is not a wiring.
     expect(commandRuns(`cat ${abs}`, abs)).toBe(false);
     expect(commandRuns(`grep -q x "${abs}" && echo found`, abs)).toBe(false);
+    // Shell source DISPLAYED, not executed: the recursive -c branch once
+    // claimed the program text wherever it appeared — `echo` runs nothing,
+    // and this shape passed verification and got deleted by uninstall.
+    expect(
+      commandRuns(`echo sh -c "$HOME"/.config/herkos/hook-claude-code.sh`, abs),
+    ).toBe(false);
+    expect(commandRuns(`echo sh -c '${abs}'`, abs)).toBe(false);
+    // The same source switch under a REAL runner still claims, recursively.
+    expect(commandRuns(`sh -c '${abs} --flag'`, abs)).toBe(true);
     // Knowingly unclaimed: a genuine invocation the runner set cannot see
     // (the path feeds xargs, not a runner). A miss costs a duplicate
     // registration; a false claim costs silent enforcement loss.
@@ -803,7 +816,10 @@ describe("re-running init over an earlier install", () => {
     // A rewriting tool re-quoted the heading to [permissions."herkos"];
     // uninstall used to take the bare selector and leave the table — an
     // orphan profile nothing selects. Ownership is established by the
-    // DECODED table together with the selector that names it.
+    // DECODED table together with the selector that names it — EVIDENCED by
+    // the record a real install leaves (herkos wired first; the shape alone
+    // no longer authorizes removal).
+    codexAdapter.wire(compile(loadEffectivePolicy()));
     const cfg = path.join(process.env.CODEX_HOME!, "config.toml");
     fs.writeFileSync(
       cfg,
