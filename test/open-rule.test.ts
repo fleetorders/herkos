@@ -164,10 +164,11 @@ describe("both dispositions on the same call: the notice surfaces, then the bloc
     expect(r.exit).toBe(2);
     expect(r.stderr).toContain("herkos NOTICE (rule heads-up)");
     expect(r.stderr).toContain("BLOCKED (herkos) rule curl-pipe-shell");
-    // The pending notice is flushed as a systemMessage before the block exits.
-    expect(
-      (JSON.parse(r.stdout) as { systemMessage: string }).systemMessage,
-    ).toContain("herkos NOTICE (rule heads-up)");
+    // The pending notice rides stderr beside the refusal: exit 2's verified
+    // channel is stderr, and a stdout systemMessage there is not parsed — it
+    // surfaces as raw JSON text next to the refusal (measured on a live
+    // harness), so the block path emits nothing on stdout.
+    expect(r.stdout).toBe("");
   });
 });
 
@@ -255,6 +256,10 @@ describe("coverage reports an open rule as advisory, never as a blocking layer",
 });
 
 describe("herkos rules says where an open rule's notice goes", () => {
+  // The timeout is explicit because the import below compiles the CLI module
+  // chain inside the test: a machine running several suites at once can spend
+  // tens of seconds there, and vitest's 5s default would flake on load, not on
+  // a defect. The test body itself is fast.
   it("prints the honest channel line for an open rule", async () => {
     write(openPush);
     const { __test } = await import("../src/cli.js");
@@ -273,5 +278,5 @@ describe("herkos rules says where an open rule's notice goes", () => {
     expect(text).toContain("ask-before-push");
     expect(text).toContain("channel:");
     expect(text).toContain("the model never sees it");
-  });
+  }, 60000);
 });

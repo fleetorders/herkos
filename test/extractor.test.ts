@@ -232,6 +232,11 @@ describe("large payloads", () => {
     const started = Date.now();
     const r = fireHook(hook, payload);
     expect(r.exit).toBe(0);
-    expect(Date.now() - started).toBeLessThan(3000);
+    // Wall-clock bound, generous on purpose. The baseline is ~0.1s (the
+    // extractor skips content no rule reads); a machine running several
+    // suites at once has measured this same run at 8.4s. The bound exists to
+    // fail a read-everything regression — minutes, not seconds — not to
+    // benchmark the machine it happens to land on.
+    expect(Date.now() - started).toBeLessThan(20000);
   });
 });
