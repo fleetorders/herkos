@@ -473,33 +473,59 @@ const KNOWN_RULE_KEYS: readonly string[] = [
 const GREP_TIMEOUT_MS = 60_000;
 
 /**
+ * Evaluations of one pattern before a timeout counts as "no verdict". The
+ * ceiling above bounds a pathological pattern, but it is also reached when
+ * the START of the grep process stalls on a loaded machine, which says
+ * nothing about the pattern: in one full run of this package's suite every
+ * pattern evaluated in a few milliseconds, and two greps out of thousands
+ * still passed 60s. One more evaluation tells the two apart. A stalled start
+ * is over by then and the retry finishes at once; a pattern that is slow on
+ * its own times out again and is refused as before. Not a higher ceiling:
+ * each evaluation keeps the same one.
+ */
+const GREP_ATTEMPTS = 2;
+
+/**
  * grep did not finish (timed out, killed, or could not start). That is not a
  * verdict on the pattern: read as "no match", it silently passed an exclusion
  * that disables its own rule. validatePolicy turns it into a stated error.
  */
 class GrepUnfinished extends Error {}
 
-/** Run grep with the pattern as an argv element; throw GrepUnfinished unless it exited. */
+/**
+ * Run grep with the pattern as an argv element; throw GrepUnfinished unless it
+ * exited. A grep that timed out is evaluated once more (GREP_ATTEMPTS); any
+ * other way of not finishing is reported at once.
+ */
 function runGrep(
   args: string[],
   input: string,
 ): { status: number; stdout: string; stderr: string } {
-  const r = spawnSync("grep", args, {
-    input,
-    encoding: "utf8",
-    timeout: GREP_TIMEOUT_MS,
-  });
-  if (r.error || r.status === null) {
-    const code = (r.error as NodeJS.ErrnoException | undefined)?.code;
+  for (let attempt = 1; ; attempt++) {
+    const r = spawnSync("grep", args, {
+      input,
+      encoding: "utf8",
+      timeout: GREP_TIMEOUT_MS,
+    });
+    if (!r.error && r.status !== null) {
+      return {
+        status: r.status,
+        stdout: r.stdout ?? "",
+        stderr: r.stderr ?? "",
+      };
+    }
+    const timedOut =
+      (r.error as NodeJS.ErrnoException | undefined)?.code === "ETIMEDOUT";
+    const reason = timedOut
+      ? `grep did not finish within ${GREP_TIMEOUT_MS / 1000}s`
+      : r.error
+        ? `grep could not run (${r.error.message})`
+        : `grep was stopped by ${r.signal ?? "a signal"}`;
+    if (timedOut && attempt < GREP_ATTEMPTS) continue;
     throw new GrepUnfinished(
-      code === "ETIMEDOUT"
-        ? `grep did not finish within ${GREP_TIMEOUT_MS / 1000}s`
-        : r.error
-          ? `grep could not run (${r.error.message})`
-          : `grep was stopped by ${r.signal ?? "a signal"}`,
+      timedOut && attempt > 1 ? `${reason} on ${attempt} attempts` : reason,
     );
   }
-  return { status: r.status, stdout: r.stdout ?? "", stderr: r.stderr ?? "" };
 }
 
 /** A grep exit that is neither "matched" (0) nor "did not match" (1) is not a verdict. */
