@@ -14,6 +14,10 @@ jobs:
     # Both legs' results are the point — a macOS-leg failure must not cancel the
     # ubuntu leg (or the reverse); that hides exactly the cross-OS divergence
     # the matrix exists to observe.
+    # If GitHub reports "The job was not acquired by Runner" with zero steps,
+    # no test ran and --log-failed can be empty. Check the annotations with
+    # gh run view <run-id>, then retry that job on the same commit with
+    # gh run rerun <run-id> --job <job-id>. Both platforms must pass.
     strategy:
       fail-fast: false
       matrix:
