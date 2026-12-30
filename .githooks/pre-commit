@@ -3,12 +3,76 @@
 
 # Repo-owned checks. This file is generated and will be overwritten; `.githooks/pre-commit.local`
 # is yours — etymd never reads, writes, or regenerates it. Put project-specific guards there.
-# A guard running tests that build fixture repositories should scrub git's exported GIT_* names
-# first — a child git inherits them and ignores its cwd, so the suite would hit the real repo:
-#   env $(env | grep -o '^GIT_[A-Za-z0-9_]*' | sed 's/^/-u /') <your command>
+# The call is deliberately NOT scrubbed: git points this hook at the temporary index of
+# `git commit --only` / `-o` / `-a` through GIT_INDEX_FILE, and a guard's staged-file reads NEED
+# that name — a blanket scrub here would read the wrong index. A guard whose tests build
+# fixture repositories scrubs per child instead, wrapping that one command in git's own list of
+# the repo-local names it exports:
+#   ( for v in $(git rev-parse --local-env-vars); do unset "$v"; done; <your command> )
 LOCAL="$(dirname "$0")/pre-commit.local"
 if [ -x "$LOCAL" ]; then
+  # Tripwire, first half: the repository's identity — core.bare, HEAD (the commit AND the
+  # branch it names: two branches at one commit share a hash), the common config's bytes —
+  # recorded before the guard runs. A repo-owned guard may CHECK anything; changing the
+  # repository itself is the one damage this hook must not let through silently, whatever the
+  # cause. The reads run with the hook's own environment, deliberately unscrubbed: they must
+  # see THIS repository even when the hook's cwd reaches it only through GIT_DIR, and they
+  # anchor the config absolutely — a guard cannot move the hook's cwd, but the record must not
+  # depend on where later reads resolve from.
+  trip_cfg="$(git rev-parse --git-common-dir 2>/dev/null)/config"
+  case $trip_cfg in
+    (/*) ;;
+    (*) trip_cfg="$PWD/$trip_cfg" ;;
+  esac
+  trip_bare=$(git config --file "$trip_cfg" core.bare 2>/dev/null || true)
+  trip_ref=$(git symbolic-ref -q HEAD 2>/dev/null || true)
+  trip_head=$(git rev-parse --verify -q HEAD 2>/dev/null || true)
+  trip_hash=$(git hash-object "$trip_cfg" 2>/dev/null || true)
   "$LOCAL" "$@" || exit 1
+  # Tripwire, second half: re-read the identity and compare. The guard's own checks may all
+  # have passed — a repository rewritten by its own gate is still damage, and a green exit
+  # over it would be the hook certifying the wound. The refusal names what changed and how to
+  # restore it. --file, rev-parse and reflog keep working where plain git commands refuse
+  # (once core.bare reads true, even git status declines), so the remedies are given in the
+  # --file form that still runs.
+  trip_bare_after=$(git config --file "$trip_cfg" core.bare 2>/dev/null || true)
+  trip_ref_after=$(git symbolic-ref -q HEAD 2>/dev/null || true)
+  trip_head_after=$(git rev-parse --verify -q HEAD 2>/dev/null || true)
+  trip_hash_after=$(git hash-object "$trip_cfg" 2>/dev/null || true)
+  if [ "$trip_bare" != "$trip_bare_after" ] || [ "$trip_ref" != "$trip_ref_after" ] || [ "$trip_head" != "$trip_head_after" ] || [ "$trip_hash" != "$trip_hash_after" ]; then
+    echo "✗ etymd: the repo-owned guard .githooks/pre-commit.local changed the repository itself — a guard may check the repo, never rewrite it; refusing" >&2
+    if [ "$trip_bare" != "$trip_bare_after" ]; then
+      echo "  core.bare: '${trip_bare:-<unset>}' → '${trip_bare_after:-<unset>}'" >&2
+      if [ -n "$trip_bare" ]; then
+        echo "  restore: git config --file \"$trip_cfg\" core.bare $trip_bare" >&2
+      else
+        echo "  restore: git config --file \"$trip_cfg\" --unset core.bare" >&2
+      fi
+    fi
+    if [ "$trip_ref" != "$trip_ref_after" ]; then
+      echo "  HEAD names another branch: ${trip_ref:-<detached>} → ${trip_ref_after:-<detached>}" >&2
+      # Both forms rewrite HEAD alone; the index and the files stay as they are.
+      if [ -n "$trip_ref" ]; then
+        echo "  restore: git symbolic-ref HEAD '$trip_ref'" >&2
+      else
+        echo "  restore: git update-ref --no-deref HEAD $trip_head" >&2
+      fi
+    fi
+    if [ "$trip_head" != "$trip_head_after" ]; then
+      echo "  HEAD moved: ${trip_head:-<unborn>} → ${trip_head_after:-<unborn>}; git reflog holds the history" >&2
+      # Never a reset that rewrites files: this refusal lands in the middle of a commit or a
+      # push, and the staged and unstaged edits it finds are in no reflog. update-ref moves the
+      # branch back and touches nothing else. An unborn branch has no commit to go back to.
+      if [ -n "$trip_head" ]; then
+        echo "  restore: git update-ref HEAD $trip_head" >&2
+        echo "  (after the restores above, if any; it keeps staged and unstaged work — read git status before committing again)" >&2
+      fi
+    fi
+    if [ "$trip_hash" != "$trip_hash_after" ]; then
+      echo "  the repository config \"$trip_cfg\" changed (hash $trip_hash → $trip_hash_after); review it with git config --file \"$trip_cfg\" --list" >&2
+    fi
+    exit 1
+  fi
 fi
 
 # Content screen — staged file bytes. Refuses to commit detail about your environment, work
@@ -17,7 +81,11 @@ fi
 # safe to commit anywhere, active only where you opted in.
 #
 # Bypass, with a reason: git commit --no-verify
-GATE="${CONTENT_GATE:-$(command -v etymd || true)}"
+GATE="${CONTENT_GATE:-etymd}"
+case "$GATE" in
+  (*/*) ;;
+  (*) GATE=$(command -v -- "$GATE" 2>/dev/null || true) ;;
+esac
 if [ -x "$GATE" ]; then
   if ! "$GATE" screen --staged; then
     "$GATE" screen --help >/dev/null 2>&1 ||
@@ -25,9 +93,10 @@ if [ -x "$GATE" ]; then
     exit 1
   fi
 elif [ -n "${CONTENT_GATE:-}" ]; then
-  echo "pre-commit: CONTENT_GATE is set but not usable: $GATE — point it at an executable etymd, or unset it (staged screen refused)" >&2
+  echo "pre-commit: CONTENT_GATE is set but not usable: $CONTENT_GATE — point it at an executable checker that understands 'screen', or unset it (staged screen refused)" >&2
+  [ -n "$GATE" ] || echo "  a bare name is looked up on PATH, and this one is not there" >&2
   exit 1
 fi
 
 exit 0
-# etymd:generated pack-v28 79bd6d98575387b5
+# etymd:generated pack-v58 e1fccc26d967f7c3
