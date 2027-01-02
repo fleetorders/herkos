@@ -95,9 +95,14 @@ interface CodexOwned {
    * this machine. Uninstall's only proof that an UNMARKED
    * `[permissions."herkos"]`-shaped table is hers (a rewriting tool may
    * strip her markers and re-quote her table) — without it or the markers,
-   * such a table is the user's and stays.
+   * such a table is the user's and stays. It speaks only for the Codex
+   * home named in `configHome`: the record lives in herkos's own directory,
+   * shared by every CODEX_HOME, and one written for a first home took a
+   * SECOND home's independently written profile for hers.
    */
   wroteConfig?: boolean;
+  /** The Codex home whose config.toml `wroteConfig` was written into. */
+  configHome?: string;
   /** Why Codex refused the generated prefix rules at the last `init`, if it did. */
   prefixRulesRejected?: string;
 }
@@ -110,6 +115,7 @@ function readCodexOwned(): CodexOwned {
     return {
       createdRulesDir: o.createdRulesDir === true,
       ...(o.wroteConfig === true ? { wroteConfig: true } : {}),
+      ...(typeof o.configHome === "string" ? { configHome: o.configHome } : {}),
       ...(typeof o.prefixRulesRejected === "string"
         ? { prefixRulesRejected: o.prefixRulesRejected }
         : {}),
@@ -557,14 +563,20 @@ function assignmentKeyOf(line: string): string | null {
  * TOML parser rejects. Such a spelling is still never rewritten; wiring
  * refuses and names it.
  */
-function duplicateOwnTables(content: string): string[] {
+interface ProfileDefinition {
+  /** 1-based line of the first definition. */
+  line: number;
+  form: "header" | "inline";
+}
+
+function duplicateOwnTables(content: string): ProfileDefinition[] {
   const lines = content.split("\n");
   const structural = structuralLineMap(lines);
   const seen = new Map<string, number>();
-  const spelling = new Map<string, string>();
-  const bump = (key: string, how: string): void => {
+  const first = new Map<string, ProfileDefinition>();
+  const bump = (key: string, where: ProfileDefinition): void => {
     seen.set(key, (seen.get(key) ?? 0) + 1);
-    if (!spelling.has(key)) spelling.set(key, how);
+    if (!first.has(key)) first.set(key, where);
   };
   let table: string[] = [];
   for (let i = 0; i < lines.length; i++) {
@@ -573,17 +585,20 @@ function duplicateOwnTables(content: string): string[] {
     if (parts) {
       table = parts;
       if (parts[0] === "permissions" && parts[1] === PROFILE)
-        bump(JSON.stringify(parts), lines[i]!.trim());
+        bump(JSON.stringify(parts), { line: i + 1, form: "header" });
       continue;
     }
     // An assignment inside `[permissions]` whose key is the profile name
     // DEFINES the profile inline — see the comment above.
     if (table.length === 1 && table[0] === "permissions") {
       if (assignmentKeyOf(lines[i]!) === PROFILE)
-        bump(JSON.stringify(["permissions", PROFILE]), lines[i]!.trim());
+        bump(JSON.stringify(["permissions", PROFILE]), {
+          line: i + 1,
+          form: "inline",
+        });
     }
   }
-  return [...seen].filter(([, n]) => n > 1).map(([k]) => spelling.get(k)!);
+  return [...seen].filter(([, n]) => n > 1).map(([k]) => first.get(k)!);
 }
 
 /**
@@ -975,7 +990,7 @@ export const codexAdapter: HarnessAdapter = {
     const dupes = duplicateOwnTables(next);
     if (dupes.length > 0) {
       throw new WireRefusalError(
-        `${p} would define ${dupes.join(", ")} more than once — the same table in a different spelling counts — which Codex refuses; nothing was written. Remove the extra herkos table(s) by hand, then re-run 'herkos init'`,
+        `${p} would define the ${PROFILE} permission profile more than once — the file already defines it at ${dupes.map((d) => `line ${d.line} (${d.form === "header" ? "a [permissions.herkos] table header" : "an inline herkos = { … } assignment under [permissions]"})`).join(" and ")}), and the same table in a different spelling counts too; Codex refuses such a file. Nothing was written. Remove the extra herkos table by hand, then re-run 'herkos init'`,
       );
     }
     // The proposed document is checked, not assumed: a root section that
@@ -1016,6 +1031,7 @@ export const codexAdapter: HarnessAdapter = {
     const nextOwned: CodexOwned = {
       createdRulesDir: owned.createdRulesDir,
       wroteConfig: true,
+      configHome: codexHome(),
     };
     const rulesText = codexRulesFile(policy);
     const prefixCount = policy.rules.reduce(
@@ -1088,15 +1104,25 @@ export const codexAdapter: HarnessAdapter = {
       // what covers her table after a rewriting tool stripped its markers.
       // A marked line inside a string is prose and never counts (see
       // removeRootLine).
+      // The marker counts where it sits AS STRUCTURE, like the marked root
+      // line: a BEGIN quoted inside a multiline string is the user's prose,
+      // and a text search over the whole file made it ownership evidence —
+      // uninstall then took a user-written table no record covered.
       const marked =
-        c.includes(BEGIN) ||
+        cl.some((l, i) => cstruct[i] && l.trim() === BEGIN) ||
         cl.some((l, i) => cstruct[i] && isMarkedRootLine(l));
       const ownTable = cl.some((l, i) => cstruct[i] && isOwnTableLine(l, true));
       const selectorOurs = rootSelectorValue(c) === PROFILE;
-      if (
-        marked ||
-        (readCodexOwned().wroteConfig === true && (ownTable || selectorOurs))
-      ) {
+      // A record that names no home predates home-bound ownership and says
+      // which home it was written for only by guesswork: it credits nothing
+      // here. The cost of that is a table left in place with the note below;
+      // the cost of guessing is a user's profile deleted.
+      const record = readCodexOwned();
+      const recordedForThisHome =
+        record.wroteConfig === true &&
+        record.configHome !== undefined &&
+        path.resolve(record.configHome) === path.resolve(codexHome());
+      if (marked || (recordedForThisHome && (ownTable || selectorOurs))) {
         fs.writeFileSync(p, removeRootLine(stripBlocks(c, true)));
         changed.push(p);
       } else if (ownTable || selectorOurs) {
@@ -1220,6 +1246,22 @@ export const codexAdapter: HarnessAdapter = {
     // speak for: present but older than the current policy, it enforces the
     // OLD list while `check` proves the fresh one — the same currency the
     // Claude adapter's stamp check demands.
+    if (!fs.existsSync(hookPath())) {
+      // The stamp check below runs only on a file that exists, and the
+      // registration check never asked for the file: a script deleted while
+      // its registration stayed read as "hook wired for shell commands" with
+      // ok: true. A registration pointing at nothing enforces nothing.
+      const registered =
+        fs.existsSync(hooksJsonPath()) &&
+        hookWiredInHooksJson(fs.readFileSync(hooksJsonPath(), "utf8"));
+      if (registered) {
+        return {
+          ok: false,
+          state: "stale",
+          detail: `hooks.json still registers the herkos hook, but the hook script at ${hookPath()} is gone — that registration enforces nothing; run 'herkos init'`,
+        };
+      }
+    }
     if (fs.existsSync(hookPath())) {
       const installedHookStamp = readInstalledStamp(hookPath());
       if (
