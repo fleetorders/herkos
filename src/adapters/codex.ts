@@ -378,6 +378,86 @@ function isOwnTableLine(line: string, anySpelling: boolean): boolean {
 }
 
 /**
+ * For each line: is it a structural BEGIN whose END follows with nothing of
+ * the user's between — the only opener that opens a block in stripBlocks,
+ * whose comment above states the rule. The install gate reads the file by
+ * the same rule (unmarkedOwnTables).
+ */
+function pairedOpeners(
+  lines: string[],
+  structural: boolean[],
+  anySpelling: boolean,
+): boolean[] {
+  const endLater: boolean[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    endLater[i] = false;
+    if (!(structural[i] && lines[i]!.trim() === BEGIN)) continue;
+    for (let j = i + 1; j < lines.length; j++) {
+      if (!structural[j]) continue;
+      const t = lines[j]!.trim();
+      if (t === END) {
+        endLater[i] = true;
+        break;
+      }
+      if (
+        t === BEGIN ||
+        (!isOwnTableLine(lines[j]!, anySpelling) && /^\s*\[/.test(lines[j]!))
+      )
+        break;
+    }
+  }
+  return endLater;
+}
+
+/**
+ * Does the ownership record say herkos wrote THIS Codex home's config? The
+ * record lives in herkos's own directory, shared by every CODEX_HOME, so it
+ * speaks only for the home it names — and one that names no home predates
+ * that and says it only by guesswork: it credits nothing. The cost of that is
+ * a table left in place with a note; the cost of guessing is a user's
+ * profile deleted.
+ */
+function ownershipRecordCoversThisHome(): boolean {
+  const record = readCodexOwned();
+  return (
+    record.wroteConfig === true &&
+    record.configHome !== undefined &&
+    path.resolve(record.configHome) === path.resolve(codexHome())
+  );
+}
+
+/**
+ * The 1-based lines of herkos-shaped table headers — any decodable spelling,
+ * the profile and its subtables — that sit OUTSIDE a marked block. Between
+ * her markers a table is hers; outside them the same shape is exactly what
+ * a user writes. The canonical spelling — the one herkos itself prints —
+ * is reclaimed by stripBlocks before the duplicate check runs, so init
+ * REPLACES it where the quoted spelling is refused as a duplicate; this
+ * is what lets the result say so instead of doing it silently.
+ */
+function unmarkedOwnTables(content: string): number[] {
+  const lines = content.split("\n");
+  const structural = structuralLineMap(lines);
+  const endLater = pairedOpeners(lines, structural, true);
+  const out: number[] = [];
+  let inBlock = false;
+  for (let i = 0; i < lines.length; i++) {
+    if (!structural[i]) continue;
+    const t = lines[i]!.trim();
+    if (inBlock) {
+      if (t === END) inBlock = false;
+      continue;
+    }
+    if (t === BEGIN && endLater[i]) {
+      inBlock = true;
+      continue;
+    }
+    if (isOwnTableLine(lines[i]!, true)) out.push(i + 1);
+  }
+  return out;
+}
+
+/**
  * Every managed block, and every herkos table left without its opening
  * marker. A tool that rewrites config.toml can drop comments and move tables
  * (seen on a live install: the opening marker was gone and the block sat
@@ -409,24 +489,7 @@ function stripBlocks(content: string, anySpelling = false): string {
   // init or uninstall. Unpaired, the opener is kept as a plain line and the
   // orphaned-table walk below still reclaims herkos's tables by their
   // headings.
-  const endLater: boolean[] = [];
-  for (let i = 0; i < lines.length; i++) {
-    endLater[i] = false;
-    if (!(structural[i] && lines[i]!.trim() === BEGIN)) continue;
-    for (let j = i + 1; j < lines.length; j++) {
-      if (!structural[j]) continue;
-      const t = lines[j]!.trim();
-      if (t === END) {
-        endLater[i] = true;
-        break;
-      }
-      if (
-        t === BEGIN ||
-        (!isOwnTableLine(lines[j]!, anySpelling) && /^\s*\[/.test(lines[j]!))
-      )
-        break;
-    }
-  }
+  const endLater = pairedOpeners(lines, structural, anySpelling);
   const kept: string[] = [];
   let inOwn = false;
   let inBlock = false;
@@ -972,8 +1035,19 @@ export const codexAdapter: HarnessAdapter = {
 
     // 1. credential-read → permission-profile deny (config.toml managed block)
     let content = "";
+    let replacedUnmarked: number[] = [];
     if (fs.existsSync(p)) {
       content = fs.readFileSync(p, "utf8");
+      // A herkos-shaped table outside her markers is AMBIGUOUS: a rewriting
+      // tool strips her markers from a live install (seen), and a user can
+      // write the same heading themselves. Re-running init over the first
+      // must work, so the table is reclaimed — but never silently, which it
+      // was for the canonical spelling (the quoted spelling is refused as a
+      // duplicate): the result names what was replaced and where its bytes
+      // are, when no record says herkos wrote it.
+      const unmarked = unmarkedOwnTables(content);
+      if (unmarked.length > 0 && !ownershipRecordCoversThisHome())
+        replacedUnmarked = unmarked;
       const bak = `${p}.herkos-bak`;
       if (!fs.existsSync(bak)) {
         fs.copyFileSync(p, bak);
@@ -1078,9 +1152,13 @@ export const codexAdapter: HarnessAdapter = {
     const conflictNote = conflict
       ? " NOTE: you already set default_permissions outside herkos's block — point it at \"herkos\" or merge, or the credential profile won't be the active one."
       : "";
+    const unmarkedNote =
+      replacedUnmarked.length > 0
+        ? ` NOTE: ${p} already held a [permissions.${PROFILE}] table at line ${replacedUnmarked[0]}, outside herkos's markers, and herkos had no record of writing it — that table was REPLACED. If it was yours, its bytes are in ${p}.herkos-bak unless an earlier init had already left one there; restore them by hand.`
+        : "";
     return {
       changed,
-      detail: `credential reads denied via the '${PROFILE}' permission profile (OS-enforced).${prefixNote} ${trustNote}${conflictNote}`,
+      detail: `credential reads denied via the '${PROFILE}' permission profile (OS-enforced).${prefixNote} ${trustNote}${conflictNote}${unmarkedNote}`,
     };
   },
 
@@ -1114,16 +1192,10 @@ export const codexAdapter: HarnessAdapter = {
         cl.some((l, i) => cstruct[i] && isMarkedRootLine(l));
       const ownTable = cl.some((l, i) => cstruct[i] && isOwnTableLine(l, true));
       const selectorOurs = rootSelectorValue(c) === PROFILE;
-      // A record that names no home predates home-bound ownership and says
-      // which home it was written for only by guesswork: it credits nothing
-      // here. The cost of that is a table left in place with the note below;
-      // the cost of guessing is a user's profile deleted.
-      const record = readCodexOwned();
-      const recordedForThisHome =
-        record.wroteConfig === true &&
-        record.configHome !== undefined &&
-        path.resolve(record.configHome) === path.resolve(codexHome());
-      if (marked || (recordedForThisHome && (ownTable || selectorOurs))) {
+      if (
+        marked ||
+        (ownershipRecordCoversThisHome() && (ownTable || selectorOurs))
+      ) {
         fs.writeFileSync(p, removeRootLine(stripBlocks(c, true)));
         changed.push(p);
       } else if (ownTable || selectorOurs) {

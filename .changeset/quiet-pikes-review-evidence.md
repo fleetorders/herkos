@@ -2,7 +2,7 @@
 "herkos": patch
 ---
 
-Five findings from an independent read of the repo, in what herkos believes
+Six findings from an independent read of the repo, in what herkos believes
 about an installation.
 
 `herkos uninstall` no longer takes a `[permissions."herkos"]` table for its
@@ -23,3 +23,10 @@ kept its stamp, so it enforced nothing and still passed `herkos status` and
 copy of the script. On Claude Code and on Codex alike, the installed file
 must now equal the generated script byte for byte; anything else reads as
 stale and asks for `herkos init`.
+
+When `herkos init` finds a `[permissions.herkos]` table in Codex's
+config.toml outside its markers and has no record of having written it, it
+still replaces the table — a rewriting tool strips the markers from a real
+install, and running init again over that must work — but no longer
+silently: the result names the line that was replaced and says where the
+previous bytes are.

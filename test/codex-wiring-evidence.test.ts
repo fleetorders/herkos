@@ -146,4 +146,29 @@ describe("evidence behind herkos's claims on a Codex home", () => {
       codexAdapter.wire(compile(loadEffectivePolicy()));
     }
   });
+
+  it("init says so when it replaces an unmarked [permissions.herkos] table it has no record of writing", () => {
+    // A herkos-shaped table with no markers is ambiguous — a rewriting tool
+    // strips her markers from a live install, and a user can write the same
+    // heading — so init reclaims it; but the canonical spelling vanished
+    // without a word where the quoted spelling is refused as a duplicate.
+    const user = [
+      'default_permissions = "my-profile"',
+      "",
+      "[permissions.herkos]",
+      "description = \"the user's own table, not herkos's\"",
+      'extends = ":workspace"',
+      "",
+    ].join("\n");
+    fs.writeFileSync(configToml(), user);
+    process.env.HERKOS_CODEX_BIN = stub(ACCEPTS);
+    const r = codexAdapter.wire(compile(loadEffectivePolicy()));
+    expect(r.detail).toMatch(/REPLACED/);
+    expect(r.detail).toMatch(/at line 3/);
+    expect(r.detail).toMatch(/no record of writing it/);
+    const after = fs.readFileSync(configToml(), "utf8");
+    expect(after.match(/^\[permissions\.herkos\]$/gm)).toHaveLength(1);
+    // The user's bytes are not gone: the backup taken before the rewrite.
+    expect(fs.readFileSync(`${configToml()}.herkos-bak`, "utf8")).toBe(user);
+  });
 });
