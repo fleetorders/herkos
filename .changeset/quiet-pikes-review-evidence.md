@@ -2,8 +2,8 @@
 "herkos": patch
 ---
 
-Four findings from an independent read of the repo, all in what herkos
-believes about a Codex installation.
+Five findings from an independent read of the repo, in what herkos believes
+about an installation.
 
 `herkos uninstall` no longer takes a `[permissions."herkos"]` table for its
 own because the file quotes a herkos marker inside a multiline string: the
@@ -16,3 +16,10 @@ is not guessed from: such a table is left in place with a note. The refusal
 number instead of quoting the user's assignment back. And `herkos status`
 no longer reports the hook as wired while hooks.json registers a script
 that is no longer on disk; it says so and asks for `herkos init`.
+
+An installed hook that was truncated or edited right after its stamp line
+kept its stamp, so it enforced nothing and still passed `herkos status` and
+`herkos check`: both judged it by that stamp and by a freshly generated
+copy of the script. On Claude Code and on Codex alike, the installed file
+must now equal the generated script byte for byte; anything else reads as
+stale and asks for `herkos init`.

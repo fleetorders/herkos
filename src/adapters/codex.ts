@@ -39,6 +39,7 @@ import {
   herkosDir,
   hookPath,
   jsonParseProblem,
+  installedHookIsCurrent,
   readInstalledStamp,
   stampOf,
 } from "./claude-code.js";
@@ -1274,6 +1275,15 @@ export const codexAdapter: HarnessAdapter = {
           detail: `the hook script at ${hookPath()} enforces an OLDER policy than the current one — run 'herkos init' to recompile`,
         };
       }
+      // A matching stamp is a claim, not the script: one truncated or
+      // edited after its stamp line carries it and enforces nothing.
+      if (!installedHookIsCurrent(current, hookPath())) {
+        return {
+          ok: false,
+          state: "stale",
+          detail: `the hook script at ${hookPath()} is not the one the current policy compiles to — it was edited or truncated after install; run 'herkos init' to recompile`,
+        };
+      }
     }
     const hookWired =
       fs.existsSync(hooksJsonPath()) &&
@@ -1344,14 +1354,13 @@ export const codexAdapter: HarnessAdapter = {
       installedDenies !== null &&
       (rootLineActive(cfg) || rootSelectorValue(cfg) === PROFILE);
     // The hook layer is credited only when the INSTALLED script carries the
-    // CURRENT policy's stamp — the corpus runs a freshly generated script,
-    // and crediting a stale one certified enforcement it no longer has.
-    const installedHookStamp = fs.existsSync(hookPath())
-      ? readInstalledStamp(hookPath())
-      : null;
+    // CURRENT policy's script, byte for byte — the corpus runs a freshly
+    // generated copy, and crediting a stale or truncated installed one
+    // certified enforcement it no longer has.
+    const hookInstalled = fs.existsSync(hookPath());
     const hookCurrent =
-      installedHookStamp !== null && installedHookStamp === stampOf(policy);
-    const hookStale = installedHookStamp !== null && !hookCurrent;
+      hookInstalled && installedHookIsCurrent(policy, hookPath());
+    const hookStale = hookInstalled && !hookCurrent;
     const hookLive =
       hookCurrent &&
       fs.existsSync(hooksJsonPath()) &&

@@ -782,6 +782,25 @@ export function readInstalledStamp(file: string = hookPath()): string | null {
 }
 
 /**
+ * Whether the file on disk IS the script this policy compiles to, byte for
+ * byte. A stamp says which policy a script CLAIMS to carry; a script
+ * truncated or edited after its stamp line kept the claim and lost the
+ * enforcement, and `herkos check` — which exercises a FRESHLY generated
+ * copy — printed PASS over it.
+ */
+export function installedHookIsCurrent(
+  policy: CompiledPolicy,
+  file: string = hookPath(),
+): boolean {
+  if (!fs.existsSync(file)) return false;
+  try {
+    return fs.readFileSync(file, "utf8") === generateHook(policy);
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Generate the hook script text from a compiled policy. Exported for tests and
  * for `herkos check`, which runs the generated script against synthetic
  * payloads. The script:
@@ -1860,14 +1879,11 @@ export const claudeCodeAdapter: HarnessAdapter = {
     // (a rule re-enabled without re-running 'herkos init') was credited for
     // enforcement the installed script does not have, and check printed PASS
     // over the older never-list. The hook layer is credited only when the
-    // installed script carries the CURRENT policy's stamp — the same
-    // currency verify() demands.
-    const installedStamp = readInstalledStamp();
+    // installed script IS the one the CURRENT policy compiles to (stamp and
+    // every byte after it — a script truncated after its stamp kept the
+    // claim and lost the enforcement).
     const hookPresent = hookRegistered && fs.existsSync(hookPath());
-    const hookLive =
-      hookPresent &&
-      installedStamp !== null &&
-      installedStamp === stampOf(policy);
+    const hookLive = hookPresent && installedHookIsCurrent(policy);
     const staleLayer = hookPresent && !hookLive;
     return policy.rules.map((r) => {
       const layers: string[] = [];
@@ -1980,6 +1996,15 @@ export const claudeCodeAdapter: HarnessAdapter = {
         ok: false,
         state: "stale",
         detail: `enforcing an OLDER policy — the hook carries '${installed}' but the current policy compiles to '${want}'; run 'herkos init' to recompile`,
+      };
+    }
+    // A matching stamp is a claim, not the script: one truncated or edited
+    // after its stamp line carries it and enforces nothing.
+    if (!installedHookIsCurrent(current)) {
+      return {
+        ok: false,
+        state: "stale",
+        detail: `${hookPath()} is not the script the current policy compiles to — it was edited or truncated after install; run 'herkos init' to recompile`,
       };
     }
     // The deny rules are a second copy of the credential never-list in a file
