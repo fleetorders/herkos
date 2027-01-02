@@ -8,7 +8,11 @@
 # .etymd-screen-allow entries (with provenance) if you must exempt a string.
 set -eu
 
-GATE="${CONTENT_GATE:-$(command -v etymd || true)}"
+GATE="${CONTENT_GATE:-etymd}"
+case "$GATE" in
+  (*/*) ;;
+  (*) GATE=$(command -v -- "$GATE" 2>/dev/null || true) ;;
+esac
 [ -x "$GATE" ] || { echo "› artifact-check: no checker installed — skipping."; exit 0; }
 
 WORK=$(mktemp -d)
@@ -27,4 +31,4 @@ if ! "$GATE" screen --dir "$WORK"; then
   exit 1
 fi
 exit 0
-# etymd:generated pack-v18 2cff669174dd425e
+# etymd:generated pack-v58 6b4b5e1a70f944a4

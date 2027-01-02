@@ -158,3 +158,25 @@ unenforced instead of wrongly enforced. A policy that lists overlapping prefixes
 is told so on every `validate`. Re-running `project init` over a registration the repo
 edited replaces it with the stock hardened command; a repo that needs more re-applies its
 edit after init.
+
+### D-010 — The proposed Codex config is parsed before it is written
+
+Before `init` replaces Codex's config.toml, the whole proposed document is parsed with a
+real TOML parser (smol-toml, the CLI's third runtime dependency). A document that will not
+parse — most often a pre-existing definition of `permissions.herkos` in a spelling the
+structural checks do not model, such as a dotted `permissions.herkos.extends = …` or an
+inline root `permissions = { herkos = { … } }` table — is refused with nothing written,
+instead of a config every Codex session refuses to load.
+
+**Why:** two review rounds in a row found a new spelling that slipped the hand-modelled
+duplicate detection, and each one meant a machine whose Codex would not start until the
+user repaired the file by hand. A parser is the class-killer: it catches every spelling,
+present and future, at the cost of one pinned dependency in the CLI. The enforcement path
+is untouched — the deployed hook is still a self-contained shell script that needs neither
+this package nor its dependencies (D-002); the parser gates a write, it does not enforce.
+
+**Consequences:** herkos refuses to rewrite a config that holds TOML its parser rejects
+even when the rejection predates herkos — a stricter posture than before, and the honest
+one: herkos cannot safely merge into a file it cannot read. The refusal message carries
+the parse error's line, never the parser's own message, which quotes the file's contents
+back; the config is the user's, and its contents do not belong in herkos's output.

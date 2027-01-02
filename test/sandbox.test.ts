@@ -7,9 +7,8 @@ import { isolateConfig } from "./helpers.js";
 const cfg = isolateConfig();
 
 const { compile, loadEffectivePolicy } = await import("../src/policy.js");
-const { claudeCodeAdapter, claudeSandboxCredentialFiles } = await import(
-  "../src/adapters/claude-code.js"
-);
+const { claudeCodeAdapter, claudeSandboxCredentialFiles, hookPath } =
+  await import("../src/adapters/claude-code.js");
 
 const policyFile = path.join(cfg, "policy.json");
 const SANDBOX = "OS sandbox for shell commands";
@@ -162,6 +161,81 @@ describe("wiring the sandbox credential list", () => {
         (f) => f.path === "~/.kube/config",
       ),
     ).toBe(false);
+    claudeCodeAdapter.unwire();
+  });
+});
+
+describe("coverage credits the hook only for a registration that runs it", () => {
+  let box = "";
+  let prev: string | undefined;
+  let sp = "";
+
+  beforeEach(() => {
+    box = fs.mkdtempSync(path.join(os.tmpdir(), "herkos-hk-"));
+    prev = process.env.CLAUDE_CONFIG_DIR;
+    process.env.CLAUDE_CONFIG_DIR = box;
+    sp = path.join(box, "settings.json");
+  });
+  afterEach(() => {
+    if (prev === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+    else process.env.CLAUDE_CONFIG_DIR = prev;
+    fs.rmSync(box, { recursive: true, force: true });
+    fs.rmSync(policyFile, { force: true });
+  });
+
+  const HOOK = "hook on every tool";
+  const hookLayer = (): string[] | undefined =>
+    claudeCodeAdapter.coverage!(compile(loadEffectivePolicy())).find(
+      (c) => c.rule === "ssh-private-keys",
+    )!.layers;
+
+  it("credits the wiring wire() itself makes", () => {
+    claudeCodeAdapter.wire(compile(loadEffectivePolicy()));
+    expect(hookLayer()).toContain(HOOK);
+    claudeCodeAdapter.unwire();
+  });
+
+  it("does not credit a registration that only NAMES the script", () => {
+    // The path appearing anywhere in the serialized settings used to count:
+    // a wrapper that displays the script read as "hook on every tool" while
+    // verify() said NOT wired — two claims about one file, one of them false.
+    claudeCodeAdapter.wire(compile(loadEffectivePolicy()));
+    const abs = hookPath();
+    fs.writeFileSync(
+      sp,
+      JSON.stringify({
+        hooks: {
+          PreToolUse: [
+            {
+              matcher: "*",
+              hooks: [{ type: "command", command: `less "${abs}"` }],
+            },
+          ],
+        },
+      }),
+    );
+    expect(hookLayer()).not.toContain(HOOK);
+    expect(claudeCodeAdapter.verify().state).toBe("unwired");
+    claudeCodeAdapter.unwire();
+  });
+
+  it("does not credit a Bash-only matcher as coverage for every tool", () => {
+    claudeCodeAdapter.wire(compile(loadEffectivePolicy()));
+    const abs = hookPath();
+    fs.writeFileSync(
+      sp,
+      JSON.stringify({
+        hooks: {
+          PreToolUse: [
+            {
+              matcher: "^Bash$",
+              hooks: [{ type: "command", command: `sh "${abs}"` }],
+            },
+          ],
+        },
+      }),
+    );
+    expect(hookLayer()).not.toContain(HOOK);
     claudeCodeAdapter.unwire();
   });
 });

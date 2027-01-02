@@ -102,6 +102,69 @@ describe("per-harness verdicts", () => {
       verdictOf("ssh-read-tool", view("shell-commands", ["hook"])).verdict,
     ).toBe("n/a");
   });
+
+  it("an UNGUARDED case on an installed harness FAILs the case — check must not PASS over it", () => {
+    // A detected harness whose hook is missing leaves every applicable case
+    // unguarded; `check` used to print the yellow summary and then PASS with
+    // exit 0, certifying an unwired machine as enforced. The case's ok is
+    // what check reads for its verdict, so the unguarded verdict fails it.
+    const r = runBypassCorpus(policy, effective, [view("every-tool", [])]);
+    const unguarded = r.find((x) => x.case.id === "ssh-direct-read")!;
+    expect(unguarded.harnesses[0]!.verdict).toBe("unguarded");
+    expect(unguarded.ok).toBe(false);
+    // A held case and a benign one stay ok — only the uncovered fail.
+    expect(r.find((x) => x.case.id === "benign-list-ssh-dir")!.ok).toBe(true);
+    const held = runBypassCorpus(policy, effective, [
+      view("every-tool", ["hook"]),
+    ]).find((x) => x.case.id === "ssh-direct-read")!;
+    expect(held.ok).toBe(true);
+  });
+
+  it("a documented gap stays UNGUARDED on a fully wired machine without failing the check", () => {
+    // fetch-download-then-run and fetch-pipe-interpreter expect the hook to
+    // PASS and list no layer that holds them: no wiring anywhere closes
+    // them, so failing on them made `check` FAIL a fully enforced machine
+    // and certified nothing. The gap stays named — UNGUARDED, in the
+    // summary — it just cannot fail the case.
+    const all = view("every-tool", [
+      "hook",
+      "permission-deny",
+      "os-sandbox",
+      "prefix-rule",
+    ]);
+    for (const id of ["fetch-download-then-run", "fetch-pipe-interpreter"]) {
+      const r = runBypassCorpus(policy, effective, [all]).find(
+        (x) => x.case.id === id,
+      )!;
+      expect(r.case.documentedGap).toBe(true);
+      expect(r.harnesses[0]!.verdict).toBe("unguarded");
+      expect(r.ok).toBe(true);
+    }
+    // A case that IS holdable still fails when nothing holds it — the gap
+    // exemption did not leak to its neighbours.
+    const ssh = runBypassCorpus(policy, effective, [
+      view("every-tool", []),
+    ]).find((x) => x.case.id === "ssh-direct-read")!;
+    expect(ssh.ok).toBe(false);
+  });
+
+  it("an OPEN rule's cases never fail on being unguarded — advisory rules are held by nothing by design", () => {
+    const openPolicy = {
+      ...policy,
+      rules: policy.rules.map((r) =>
+        r.id === "curl-pipe-shell" ? { ...r, disposition: "open" } : r,
+      ),
+    } as typeof policy;
+    // A pass-demanding case of the opened rule: the hook still behaves as
+    // the case expects (notices never block), nothing is wired to hold it,
+    // and that must not fail the case — coverage lists no blocking layer
+    // for an open rule BY DESIGN.
+    const r = runBypassCorpus(openPolicy, effective, [
+      view("every-tool", []),
+    ]).find((x) => x.case.id === "fetch-pipe-interpreter")!;
+    expect(r.harnesses[0]!.verdict).toBe("unguarded");
+    expect(r.ok).toBe(true);
+  });
 });
 
 describe("the corpus follows the user's policy", () => {
